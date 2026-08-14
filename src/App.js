@@ -32,7 +32,8 @@ const store = {
 // Admins fixos do sistema: sempre existem, não podem ser removidos
 const FIXED_ADMINS = [
   { email: "lucas@pontoacafe.com.br", nome: "Lucas", senha: "171195" },
-  { email: "israel.daywis@gmail.com", nome: "Israel", senha: "ID1234567@si" }
+  { email: "israel.daywis@gmail.com", nome: "Israel", senha: "ID1234567@si" },
+  { email: "implantacao@pontoacafe.com.br", nome: "Ricardo", senha: "12345678" }
 ];
 
 // Estrutura de usuário:
