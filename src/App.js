@@ -32,8 +32,7 @@ const store = {
 // Admins fixos do sistema: sempre existem, não podem ser removidos
 const FIXED_ADMINS = [
   { email: "lucas@pontoacafe.com.br", nome: "Lucas", senha: "171195" },
-  { email: "israel.daywis@gmail.com", nome: "Israel", senha: "ID1234567@si" },
-  { email: "implantacao@pontoacafe.com.br", nome: "Ricardo", senha: "12345678" }
+  { email: "israel.daywis@gmail.com", nome: "Israel", senha: "ID1234567@si" }
 ];
 
 // Estrutura de usuário:
@@ -2631,10 +2630,13 @@ function WhatsAppView({ obras, contatos, setContatos, agend, setAgend }) {
   );
 }
 
-function ConfigView({ obras, templates, setTemplates }) {
-  const [tab, setTab] = useState("import");
+function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, contatos, setContatos, agend, setAgend }) {
+  const [tab, setTab] = useState("backup");
   const [msg, setMsg] = useState("");
   const [novoTpl, setNovoTpl] = useState({ nome: "", descricao: "" });
+  const [backupMsg, setBackupMsg] = useState("");
+  const [restoreConfirm, setRestoreConfirm] = useState(null); // { data, fileName }
+  const [selectedObraId, setSelectedObraId] = useState(obras[0]?.id || null);
 
   const handleFile = async (e) => {
     const file = e.target.files[0];
@@ -2653,11 +2655,176 @@ function ConfigView({ obras, templates, setTemplates }) {
     setTemplates([...templates, { id: Date.now(), nome: file.name.replace(".csv", ""), descricao: "Importado em " + new Date().toLocaleDateString("pt-BR"), tarefas }]);
   };
 
+  // ═══ BACKUP COMPLETO ═══════════════════════════════════════════════════════
+  const doFullBackup = () => {
+    const backup = {
+      _meta: {
+        version: "v2.7-backup",
+        createdAt: new Date().toISOString(),
+        appVersion: "Alpha Implantações v2.7",
+        totalObras: obras.length,
+        totalTarefas: obras.reduce((a, o) => a + o.tarefas.length, 0),
+        totalArquivos: obras.reduce((a, o) => a + (o.arquivos?.length || 0) + o.tarefas.reduce((b, t) => b + (t.arquivos?.length || 0), 0), 0)
+      },
+      obras: obras,
+      logs: logs || [],
+      contatos: contatos || [],
+      templates: templates || [],
+      agend: agend || null,
+      // Também salvo os usuários e configurações administrativas
+      users: userStore.getAll(),
+      recoveries: recoveryStore.getAll(),
+      adminLogs: adminLogStore.getAll()
+    };
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const ts = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
+    a.href = url;
+    a.download = "backup-alpha-implantacoes-" + ts + ".json";
+    a.click();
+    URL.revokeObjectURL(url);
+    setBackupMsg("✅ Backup completo baixado! Guarde o arquivo em local seguro. Total: " + obras.length + " obras, " + backup._meta.totalTarefas + " tarefas, " + backup._meta.totalArquivos + " arquivos.");
+  };
+
+  const handleRestoreFile = async (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    try {
+      const txt = await file.text();
+      const data = JSON.parse(txt);
+      if (!data._meta || !data.obras) { setBackupMsg("❌ Arquivo de backup inválido."); return; }
+      setRestoreConfirm({ data, fileName: file.name });
+      setBackupMsg("");
+    } catch (err) {
+      setBackupMsg("❌ Não foi possível ler o arquivo: " + err.message);
+    }
+    e.target.value = ""; // permite recarregar mesmo arquivo
+  };
+
+  const confirmRestore = () => {
+    const { data } = restoreConfirm;
+    if (data.obras) setObras(data.obras);
+    if (data.logs && setLogs) setLogs(data.logs);
+    if (data.contatos && setContatos) setContatos(data.contatos);
+    if (data.templates) setTemplates(data.templates);
+    if (data.agend && setAgend) setAgend(data.agend);
+    if (data.users) { try { localStorage.setItem("ai-users-v2", JSON.stringify(data.users)); } catch {} }
+    if (data.recoveries) { try { localStorage.setItem("ai-recovery-v1", JSON.stringify(data.recoveries)); } catch {} }
+    if (data.adminLogs) { try { localStorage.setItem("ai-adminlog-v1", JSON.stringify(data.adminLogs)); } catch {} }
+    setRestoreConfirm(null);
+    setBackupMsg("✅ Restauração concluída! Recarregue a página para ver todos os dados atualizados.");
+    setTimeout(() => { if (confirm("Deseja recarregar a página agora para ver todos os dados?")) window.location.reload(); }, 800);
+  };
+
+  // ═══ EXPORTAR OBRA ESPECÍFICA (CSV) ════════════════════════════════════════
+  const exportObraCSV = () => {
+    const obra = obras.find(o => o.id === selectedObraId);
+    if (!obra) { setBackupMsg("❌ Selecione uma obra."); return; }
+    const hdr = ["Nº","Prioridade","Tarefa","Status","Progresso %","Responsável","Comentário","Custo Previsto","Custo Realizado","Início (dias)","Duração (dias)"];
+    const rows = obra.tarefas.map((t, i) => [
+      i + 1, t.p, '"' + (t.t || "").replace(/"/g, "'") + '"',
+      t.status, t.progresso, '"' + (t.responsavel || "") + '"',
+      '"' + (t.comentario || "").replace(/"/g, "'") + '"',
+      t.custo_previsto || 0, t.custo_realizado || 0, t.s, t.d
+    ].join(","));
+    // Cabeçalho da obra
+    const metaLines = [
+      "OBRA:," + obra.nome,
+      "CIDADE:," + (obra.cidade || ""),
+      "ENDEREÇO:," + (obra.endereco || ""),
+      "RESPONSÁVEL:," + (obra.resp || ""),
+      "DATA BASE:," + obra.dataBase,
+      "STATUS:," + obra.obraStatus,
+      "AVANÇO:," + obra.avanco + "%",
+      "IDP:," + obra.idp,
+      "PPC:," + obra.ppc + "%",
+      "FRANQUEADO:," + (obra.franqueado?.nome || ""),
+      "TELEFONE:," + (obra.franqueado?.telefone || ""),
+      "EMAIL:," + (obra.franqueado?.email || ""),
+      ""
+    ];
+    const csv = "\uFEFF" + metaLines.join("\n") + hdr.join(",") + "\n" + rows.join("\n");
+    const a = document.createElement("a");
+    a.href = "data:text/csv;charset=utf-8," + encodeURIComponent(csv);
+    const safeName = obra.nome.replace(/[^\w\s-]/g, "").replace(/\s+/g, "-").toLowerCase();
+    a.download = "obra-" + safeName + "-" + new Date().toISOString().slice(0, 10) + ".csv";
+    a.click();
+    setBackupMsg("✅ Obra '" + obra.nome + "' exportada em CSV!");
+  };
+
   return (
     <div>
       <h2 style={{ fontFamily: "'Montserrat',sans-serif", color: B.cafe, margin: "0 0 14px", fontSize: 18, fontWeight: 800 }}>⚙️ Configurações</h2>
-      <Tabs tabs={[{ id: "import", l: "📥 Importar" }, { id: "export", l: "📤 Exportar" }, { id: "templates", l: "📋 Templates" }]} active={tab} onChange={setTab} />
+      <Tabs tabs={[
+        { id: "backup", l: "💾 Backup" },
+        { id: "import", l: "📥 Importar" },
+        { id: "export", l: "📤 Exportar" },
+        { id: "templates", l: "📋 Templates" }
+      ]} active={tab} onChange={setTab} />
       <div style={{ height: 14 }} />
+
+      {tab === "backup" && (
+        <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+
+          {/* Backup Completo */}
+          <div style={{ background: B.branco, borderRadius: 12, padding: 18, border: "2px solid " + B.dourado }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+              <span style={{ fontSize: 22 }}>💾</span>
+              <div style={{ fontWeight: 800, fontSize: 15, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>Backup Completo do Sistema</div>
+            </div>
+            <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.7, marginBottom: 14, fontFamily: "'Montserrat',sans-serif" }}>
+              Baixa um arquivo <strong>.json</strong> contendo <strong>tudo</strong>: obras, tarefas, comentários, contatos, arquivos anexados, usuários, permissões, logs e configurações. Guarde em local seguro (Drive, Dropbox, computador).
+              <br /><br />
+              <strong style={{ color: B.cafe }}>Recomendado antes de qualquer atualização grande do sistema.</strong>
+            </div>
+            <div style={{ background: B.offwhite, borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 11, color: B.caramelo, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.6 }}>
+              📊 Dados no sistema agora: <strong>{obras.length} obras</strong> · <strong>{obras.reduce((a, o) => a + o.tarefas.length, 0)} tarefas</strong> · <strong>{obras.reduce((a, o) => a + (o.arquivos?.length || 0) + o.tarefas.reduce((b, t) => b + (t.arquivos?.length || 0), 0), 0)} arquivos</strong> · <strong>{(logs || []).length} registros de log</strong>
+            </div>
+            <Btn full color={B.dourado} onClick={doFullBackup}>💾 Baixar Backup Completo (.json)</Btn>
+          </div>
+
+          {/* Restaurar Backup */}
+          <div style={{ background: B.branco, borderRadius: 12, padding: 18, border: "1px solid " + B.creme }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+              <span style={{ fontSize: 22 }}>♻️</span>
+              <div style={{ fontWeight: 800, fontSize: 15, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>Restaurar Backup</div>
+            </div>
+            <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.7, marginBottom: 14, fontFamily: "'Montserrat',sans-serif" }}>
+              Restaura um backup anterior a partir de um arquivo <strong>.json</strong>. Isso <strong style={{ color: B.vermelho }}>substitui todos os dados atuais</strong> pelos do arquivo. Use com cuidado.
+            </div>
+            <label style={{ display: "block", cursor: "pointer", border: "2px dashed " + B.creme, borderRadius: 10, padding: "18px", textAlign: "center", background: B.offwhite }}>
+              <div style={{ fontSize: 24, marginBottom: 4 }}>📤</div>
+              <span style={{ fontSize: 13, fontWeight: 700, color: B.caramelo, fontFamily: "'Montserrat',sans-serif" }}>Selecionar arquivo de backup (.json)</span>
+              <input type="file" accept=".json,application/json" onChange={handleRestoreFile} style={{ display: "none" }} />
+            </label>
+          </div>
+
+          {/* Exportar Obra Específica */}
+          <div style={{ background: B.branco, borderRadius: 12, padding: 18, border: "1px solid " + B.creme }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 8 }}>
+              <span style={{ fontSize: 22 }}>📤</span>
+              <div style={{ fontWeight: 800, fontSize: 15, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>Exportar Obra Específica (CSV)</div>
+            </div>
+            <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.7, marginBottom: 12, fontFamily: "'Montserrat',sans-serif" }}>
+              Baixa um <strong>.csv</strong> de uma obra específica com todas as tarefas, status, progresso, custos e comentários. Útil para compartilhar com equipe externa ou arquivar.
+            </div>
+            <div style={{ marginBottom: 10 }}>
+              <label style={{ display: "block", fontSize: 10, fontWeight: 700, color: B.caramelo, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: 4, fontFamily: "'Montserrat',sans-serif" }}>Obra</label>
+              <select value={selectedObraId || ""} onChange={e => setSelectedObraId(Number(e.target.value))} style={{ width: "100%", padding: "10px 12px", borderRadius: 8, border: "1px solid " + B.creme, fontSize: 13, background: B.offwhite, minHeight: 42, fontFamily: "'Montserrat',sans-serif" }}>
+                {obras.map(o => <option key={o.id} value={o.id}>{o.nome}</option>)}
+              </select>
+            </div>
+            <Btn full outline color={B.caramelo} onClick={exportObraCSV}>📥 Baixar CSV da Obra</Btn>
+          </div>
+
+          {backupMsg && (
+            <div style={{ padding: "12px 14px", borderRadius: 8, fontSize: 12, fontWeight: 600, background: backupMsg.startsWith("✅") ? "#e8f5e1" : "#fdecea", color: backupMsg.startsWith("✅") ? B.verde : B.vermelho, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.6 }}>
+              {backupMsg}
+            </div>
+          )}
+        </div>
+      )}
 
       {tab === "import" && (
         <div style={{ background: B.branco, borderRadius: 12, padding: 20, border: "1px solid " + B.creme }}>
@@ -2709,6 +2876,29 @@ function ConfigView({ obras, templates, setTemplates }) {
               {i > 0 && <button onClick={() => setTemplates(templates.filter(x => x.id !== t.id))} style={{ padding: "6px 10px", borderRadius: 6, background: "#fdecea", border: "none", cursor: "pointer", fontSize: 11, color: B.vermelho, fontWeight: 700, minHeight: 34, fontFamily: "'Montserrat',sans-serif" }}>✕</button>}
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Modal de confirmação de restore */}
+      {restoreConfirm && (
+        <div onClick={() => setRestoreConfirm(null)} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.7)", zIndex: 500, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div onClick={e => e.stopPropagation()} style={{ background: B.branco, borderRadius: 14, padding: 22, maxWidth: 480, width: "100%", maxHeight: "90vh", overflow: "auto" }}>
+            <div style={{ fontSize: 40, textAlign: "center", marginBottom: 12 }}>⚠️</div>
+            <div style={{ fontFamily: "'Montserrat',sans-serif", fontSize: 16, fontWeight: 800, color: B.cafe, textAlign: "center", marginBottom: 10 }}>Confirmar Restauração</div>
+            <div style={{ background: B.offwhite, borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 11, color: B.caramelo, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.7 }}>
+              <strong>Arquivo:</strong> {restoreConfirm.fileName}<br />
+              <strong>Criado em:</strong> {new Date(restoreConfirm.data._meta.createdAt).toLocaleString("pt-BR")}<br />
+              <strong>Versão:</strong> {restoreConfirm.data._meta.appVersion || "?"}<br />
+              <strong>Contém:</strong> {restoreConfirm.data._meta.totalObras} obras, {restoreConfirm.data._meta.totalTarefas} tarefas, {restoreConfirm.data._meta.totalArquivos} arquivos
+            </div>
+            <div style={{ background: "#fdecea", border: "1px solid " + B.vermelho + "44", borderRadius: 8, padding: 12, marginBottom: 16, fontSize: 12, color: B.vermelho, fontWeight: 600, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.6 }}>
+              ⚠️ Todos os dados atuais serão <strong>substituídos</strong> pelos do backup. Esta ação não pode ser desfeita (a menos que você tenha feito um backup dos dados atuais antes).
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <Btn outline color={B.cinza} onClick={() => setRestoreConfirm(null)}>Cancelar</Btn>
+              <Btn full color={B.vermelho} onClick={confirmRestore}>♻️ Sim, restaurar</Btn>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -2909,7 +3099,7 @@ export default function App() {
               ? <UsuariosView currentUser={user} obras={obras} isMobile={isMobile} refreshKey={userRefresh} onRefresh={() => setUserRefresh(x => x + 1)} />
               : <AccessDenied />)}
             {view === "config" && (isAdmin(user)
-              ? <ConfigView obras={obras} templates={templates} setTemplates={setTemplates} />
+              ? <ConfigView obras={obras} templates={templates} setTemplates={setTemplates} setObras={setObras} logs={logs} setLogs={setLogs} contatos={contatos} setContatos={setContatos} agend={agend} setAgend={setAgend} />
               : <AccessDenied />)}
           </div>
         </div>
