@@ -65,6 +65,42 @@ const dataStore = {
     return { ok: true };
   },
 
+  // Exclui UMA implantação. As tarefas e o checklist vivem dentro do próprio JSON
+  // da obra (mesma linha), então saem junto atomicamente — não existe nem é criada
+  // regra de cascata para elas. Os anexos ficam no Storage sob <obraId>/, e são
+  // naturalmente dependentes: se não forem removidos, viram arquivo órfão ocupando
+  // cota. Logs e contatos NÃO são tocados: referenciam a obra por nome/texto livre,
+  // são registro histórico compartilhado, e apagá-los seria criar uma regra nova.
+  async apagarObra(obraId) {
+    // 1) anexos no Storage, dentro do prefixo desta obra e de mais nenhuma
+    try {
+      const caminhos = [];
+      const { data: pastas } = await supabase.storage.from(BUCKET_ANEXOS).list(String(obraId));
+      for (const pasta of (pastas || [])) {
+        if (pasta.id === null || !pasta.name) continue; // entrada de pasta
+        const { data: arqs } = await supabase.storage
+          .from(BUCKET_ANEXOS).list(String(obraId) + "/" + pasta.name);
+        for (const a of (arqs || [])) {
+          if (a.name) caminhos.push(String(obraId) + "/" + pasta.name + "/" + a.name);
+        }
+      }
+      if (caminhos.length) await supabase.storage.from(BUCKET_ANEXOS).remove(caminhos);
+    } catch (e) {
+      // Falhar aqui não impede a exclusão da obra — só deixa anexo órfão.
+      console.warn("apagarObra: limpeza de anexos falhou:", e?.message);
+    }
+
+    // 2) a linha da obra. O .select() é essencial: quando a RLS recusa, o Supabase
+    //    devolve sucesso com zero linhas em vez de erro. Sem isto, a interface diria
+    //    "excluído" sem nada ter sido excluído.
+    const { data, error } = await supabase
+      .from("obras").delete().eq("id", obraId).select("id");
+    if (error) return { ok: false, erro: error.message };
+    if (!data || data.length === 0)
+      return { ok: false, erro: "Você não tem permissão para excluir implantações. Apenas administradores podem." };
+    return { ok: true };
+  },
+
   async carregarChave(key, def) {
     const { data, error } = await supabase
       .from("app_data").select("data").eq("key", key).maybeSingle();
@@ -2309,8 +2345,11 @@ function TopBar({ isMobile, onMenu, alertCount, view, selObra, user, onLogout })
 }
 
 // ─── HOME ─────────────────────────────────────────────────────────────────────
-function HomeView({ obras, onSelect, logs, isMobile, templates, onApplyTemplate, user }) {
+function HomeView({ obras, onSelect, logs, isMobile, templates, onApplyTemplate, user, onDelete }) {
   const [tab, setTab] = useState("dash");
+  // Confirmação de exclusão de implantação (guarda a obra escolhida)
+  const [excluindo, setExcluindo] = useState(null);
+  const [apagando, setApagando] = useState(false);
   const tot = obras.length;
   const atrs = obras.filter(o => o.obraStatus === "Atrasada").length;
   const risco = obras.filter(o => o.obraStatus === "Em Risco").length;
@@ -2365,8 +2404,15 @@ function HomeView({ obras, onSelect, logs, isMobile, templates, onApplyTemplate,
                   {o.atras > 0 && <span style={{ fontSize: 10, color: B.vermelho, fontFamily: "'Montserrat',sans-serif" }}>⚠️ {o.atras} atras.</span>}
                   <span style={{ fontSize: 10, color: B.cinza, fontFamily: "'Montserrat',sans-serif" }}>IDP: {o.idp}</span>
                 </div>
-                <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid " + B.creme }}>
+                <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid " + B.creme, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
                   <TemplateSelector obra={o} templates={templates} onApply={tpl => onApplyTemplate(o, tpl)} readOnly={!canEdit(user)} />
+                  {isAdmin(user) && !user?.isVisitor && (
+                    <button
+                      onClick={e => { e.stopPropagation(); setExcluindo(o); }}
+                      title="Excluir implantação"
+                      style={{ background: "#fdecea", border: "1px solid " + B.vermelho + "33", borderRadius: 6, padding: "5px 9px", cursor: "pointer", fontSize: 10, fontWeight: 700, color: B.vermelho, fontFamily: "'Montserrat',sans-serif", minHeight: 28, flexShrink: 0 }}
+                    >🗑 Excluir</button>
+                  )}
                 </div>
               </div>
             ))}
@@ -2422,6 +2468,50 @@ function HomeView({ obras, onSelect, logs, isMobile, templates, onApplyTemplate,
               </div>
             ))
           }
+        </div>
+      )}
+
+      {/* Confirmação de exclusão de implantação — a exclusão só ocorre após confirmar */}
+      {excluindo && (
+        <div onClick={() => !apagando && setExcluindo(null)}
+             style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.7)", zIndex: 600, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div onClick={e => e.stopPropagation()}
+               style={{ background: B.branco, borderRadius: 14, padding: 22, maxWidth: 420, width: "100%" }}>
+            <div style={{ fontSize: 38, textAlign: "center", marginBottom: 10 }}>🗑</div>
+            <div style={{ fontFamily: "'Montserrat',sans-serif", fontSize: 17, fontWeight: 800, color: B.cafe, textAlign: "center", marginBottom: 6 }}>
+              Excluir implantação?
+            </div>
+            <div style={{ fontSize: 13, fontWeight: 700, color: B.caramelo, textAlign: "center", marginBottom: 14, fontFamily: "'Montserrat',sans-serif" }}>
+              {excluindo.nome}
+            </div>
+            <div style={{ background: "#fdecea", border: "1px solid " + B.vermelho + "33", borderRadius: 8, padding: 12, marginBottom: 16, fontSize: 12, color: B.cafe, lineHeight: 1.65, fontFamily: "'Montserrat',sans-serif" }}>
+              A exclusão remove esta implantação e os dados relacionados a ela:
+              <div style={{ marginTop: 7 }}>
+                • <strong>{(excluindo.tarefas || []).length} tarefas</strong> com progresso, comentários e custos<br />
+                • <strong>{(excluindo.arquivos || []).length + (excluindo.tarefas || []).reduce((a, t) => a + (t.arquivos?.length || 0), 0)} arquivos</strong> anexados<br />
+                • dados do franqueado e contatos desta implantação
+              </div>
+              <div style={{ marginTop: 9, color: B.vermelho, fontWeight: 700 }}>
+                Esta ação não pode ser desfeita, e vale para toda a equipe.
+              </div>
+              <div style={{ marginTop: 7, fontSize: 11, color: B.cinza, fontWeight: 500 }}>
+                As outras implantações e o histórico de atividades não são afetados.
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <Btn outline color={B.cinza} disabled={apagando} onClick={() => setExcluindo(null)}>Cancelar</Btn>
+              <Btn full color={B.vermelho} disabled={apagando}
+                   onClick={async () => {
+                     setApagando(true);
+                     const res = await onDelete(excluindo);
+                     setApagando(false);
+                     if (res?.ok) setExcluindo(null);
+                     else alert(res?.erro || "Não foi possível excluir a implantação.");
+                   }}>
+                {apagando ? "⏳ Excluindo..." : "Excluir implantação"}
+              </Btn>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -3574,6 +3664,17 @@ export default function App() {
     if (!canAccessObra(user, obra.id)) return;
     setSelObra(obra); setView("obra-detail");
   }, [user]);
+  // Exclusão de implantação. A autorização real está na RLS (política obras_delete,
+  // só admin) — este código apenas reflete o resultado. Trocar um id no navegador não
+  // dá acesso a nada: o banco recusa e apagarObra devolve erro de permissão.
+  const handleExcluirObra = useCallback(async (obra) => {
+    const res = await dataStore.apagarObra(obra.id);
+    if (!res.ok) return res;
+    setObras(prev => prev.filter(o => o.id !== obra.id));
+    setSelObra(prev => (prev && prev.id === obra.id ? null : prev));
+    return { ok: true };
+  }, []);
+
   const handleCriar = useCallback(async (nova) => {
     const res = await dataStore.criarObra(nova);
     if (!res.ok) { alert("Não foi possível criar a obra no servidor: " + res.erro); return; }
@@ -3714,7 +3815,7 @@ export default function App() {
           )}
           <TopBar isMobile={isMobile} onMenu={() => setSidebarOpen(true)} alertCount={alertCount} view={view} selObra={selObra} user={user} onLogout={handleLogout} />
           <div style={{ flex: 1, padding: isMobile ? "0 16px 24px" : "0 26px 24px", overflowX: "hidden" }}>
-            {view === "home" && <HomeView obras={obrasVisiveis} onSelect={handleSelect} logs={user?.isVisitor ? [] : logs} isMobile={isMobile} templates={templates} onApplyTemplate={handleApplyTemplate} user={user} />}
+            {view === "home" && <HomeView obras={obrasVisiveis} onSelect={handleSelect} logs={user?.isVisitor ? [] : logs} isMobile={isMobile} templates={templates} onApplyTemplate={handleApplyTemplate} user={user} onDelete={handleExcluirObra} />}
             {view === "obra-detail" && selObra && canAccessObra(user, selObra.id) && <ObraDetail obra={selObra} onBack={() => setView("home")} onUpdate={handleUpdate} addLog={addLog} isMobile={isMobile} user={user} templates={templates} onApplyTemplate={handleApplyTemplate} />}
             {view === "nova" && (!user?.isVisitor && canEdit(user) && (isAdmin(user) || user?.permissoes?.todas)
               ? <NovaObra onBack={() => setView("home")} templates={templates} onCriar={handleCriar} isMobile={isMobile} />
