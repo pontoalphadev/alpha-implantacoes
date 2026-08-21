@@ -1,5 +1,6 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import * as XLSX from "xlsx";
+import { supabase, traduzErro } from "./supabaseClient";
 
 const B = {
   cafe:"#2c1810", marrom:"#4a3020", caramelo:"#8b6f4e", dourado:"#c4a478",
@@ -31,152 +32,189 @@ const store = {
 
 // ─── USERS & PERMISSIONS ──────────────────────────────────────────────────────
 // Admins fixos do sistema: sempre existem, não podem ser removidos
-const FIXED_ADMINS = [
-  { email: "lucas@pontoacafe.com.br", nome: "Lucas", senha: "171195" },
-  { email: "israel.daywis@gmail.com", nome: "Israel", senha: "ID1234567@si"},
-  { email: "viniciusalveswork@outlook.com", nome: "Vinicius", senha: "1234567@si"},
-  { email: "implantacao@pontoacafe.com.br", nome: "Ricardo", senha: "AnnAMaitE150805@"}
+// Contatos exibidos na tela de "aguardando aprovação". Só para o usuário saber a
+// quem pedir liberação — nenhuma senha, nenhum privilégio vem daqui. Quem é admin
+// de verdade está na coluna role da tabela profiles.
+const ADMIN_CONTATOS = [
+  { nome: "Lucas",    email: "lucas@pontoacafe.com.br" },
+  { nome: "Israel",   email: "israel.daywis@gmail.com" },
+  { nome: "Vinicius", email: "viniciusalveswork@outlook.com" },
+  { nome: "Ricardo",  email: "implantacao@pontoacafe.com.br" }
 ];
 
-// Estrutura de usuário:
-// { nome, email, senha, role: "admin" | "user",
-//   status: "pendente" | "aprovado" | "bloqueado",
-//   permissoes: { todas: bool, obras: [obraIds], viewOnly: bool },
-//   mustChangePassword: bool,
-//   approvedBy, approvedAt, createdAt, isFixed: bool }
+// ─── USUÁRIOS & PERMISSÕES (Supabase) ────────────────────────────────────────
+// As senhas NÃO existem mais neste arquivo. Elas vivem no auth.users do Supabase,
+// com hash, e nunca chegam ao navegador. Os administradores são definidos na
+// coluna role da tabela profiles, e protegidos por is_protected.
+//
+// Formato do objeto de usuário — IDÊNTICO ao anterior, de propósito: assim todo
+// o resto do app (Sidebar, ObraDetail, permissões, modo visitante) continua
+// funcionando sem alteração.
+// { id, nome, email, role, status, permissoes:{todas,obras,viewOnly},
+//   mustChangePassword, isFixed, createdAt, approvedBy, approvedAt }
+
+function perfilParaUsuario(p) {
+  if (!p) return null;
+  return {
+    id: p.id,
+    nome: p.nome || "",
+    email: p.email,
+    role: p.role,
+    status: p.status,
+    permissoes: p.permissoes || { todas: false, obras: [], viewOnly: true },
+    mustChangePassword: !!p.must_change_password,
+    isFixed: !!p.is_protected,
+    createdAt: p.created_at,
+    approvedBy: p.approved_by,
+    approvedAt: p.approved_at
+  };
+}
 
 const userStore = {
-  getAll() {
-    try { const v = localStorage.getItem("ai-users-v2"); return v ? JSON.parse(v) : []; } catch { return []; }
+  // Lista todos os perfis. A RLS garante que só admin recebe mais de um.
+  async getAll() {
+    const { data, error } = await supabase
+      .from("profiles").select("*").order("created_at", { ascending: true });
+    if (error) { console.error("getAll", error.message); return []; }
+    return (data || []).map(perfilParaUsuario);
   },
-  save(users) {
-    try { localStorage.setItem("ai-users-v2", JSON.stringify(users)); } catch {}
+
+  // Perfil do usuário logado.
+  async getCurrent() {
+    const { data: { session } } = await supabase.auth.getSession();
+    if (!session?.user) return null;
+    const { data, error } = await supabase
+      .from("profiles").select("*").eq("id", session.user.id).maybeSingle();
+    if (error || !data) return null;
+    return perfilParaUsuario(data);
   },
-  init() {
-    const users = userStore.getAll();
-    let changed = false;
-    // Remove admin demo antigo que não está mais na lista fixa
-    const fixedEmails = FIXED_ADMINS.map(a => a.email.toLowerCase());
-    for (let i = users.length - 1; i >= 0; i--) {
-      if (users[i].isFixed && !fixedEmails.includes(users[i].email)) {
-        users.splice(i, 1); changed = true;
-      }
-    }
-    FIXED_ADMINS.forEach(a => {
-      const existing = users.find(u => u.email === a.email.toLowerCase());
-      if (!existing) {
-        users.push({
-          nome: a.nome, email: a.email.toLowerCase(), senha: a.senha,
-          role: "admin", status: "aprovado",
-          permissoes: { todas: true, obras: [], viewOnly: false },
-          mustChangePassword: false,
-          createdAt: new Date().toISOString(), isFixed: true
-        });
-        changed = true;
-      } else {
-        if (!existing.isFixed || existing.role !== "admin" || existing.status !== "aprovado") {
-          existing.isFixed = true; existing.role = "admin"; existing.status = "aprovado";
-          existing.permissoes = { todas: true, obras: [], viewOnly: false };
-          changed = true;
-        }
-        // Atualiza senha se ainda for a antiga padrão
-        if (existing.senha === "alpha2026") { existing.senha = a.senha; changed = true; }
-      }
+
+  // Cadastro. O perfil é criado pelo gatilho do banco, sempre como pendente.
+  async add(nome, email, senha) {
+    const { error } = await supabase.auth.signUp({
+      email: email.trim().toLowerCase(),
+      password: senha,
+      options: { data: { nome: nome.trim() } }
     });
-    if (changed) userStore.save(users);
-  },
-  add(nome, email, senha, opts = {}) {
-    const users = userStore.getAll();
-    const emailNorm = email.trim().toLowerCase();
-    if (users.find(u => u.email === emailNorm)) return { ok: false, erro: "Este email já está cadastrado." };
-    users.push({
-      nome: nome.trim(), email: emailNorm, senha: senha.trim(),
-      role: opts.role || "user",
-      status: opts.status || "pendente",
-      permissoes: opts.permissoes || { todas: false, obras: [], viewOnly: true },
-      mustChangePassword: opts.mustChangePassword || false,
-      createdAt: new Date().toISOString(), isFixed: false
-    });
-    userStore.save(users);
+    if (error) return { ok: false, erro: traduzErro(error.message) };
+    // Encerra a sessão criada automaticamente: o acesso só vale após aprovação.
+    await supabase.auth.signOut();
     return { ok: true };
   },
-  authenticate(email, senha) {
-    const emailNorm = email.trim().toLowerCase();
-    const senhaNorm = senha.trim();
-    const users = userStore.getAll();
-    const user = users.find(u => u.email === emailNorm && u.senha === senhaNorm);
-    if (!user) return { ok: false, erro: "Email ou senha incorretos." };
-    if (user.status === "bloqueado") return { ok: false, erro: "Sua conta foi bloqueada. Contate um administrador." };
-    return { ok: true, user };
+
+  // Login. Devolve o perfil; quem checa status é a tela de login.
+  async authenticate(email, senha) {
+    const { data, error } = await supabase.auth.signInWithPassword({
+      email: email.trim().toLowerCase(),
+      password: senha.trim()
+    });
+    if (error) return { ok: false, erro: traduzErro(error.message) };
+
+    const { data: perfil } = await supabase
+      .from("profiles").select("*").eq("id", data.user.id).maybeSingle();
+
+    if (!perfil) {
+      await supabase.auth.signOut();
+      return { ok: false, erro: "Sua conta não tem perfil no sistema. Contate um administrador." };
+    }
+    if (perfil.status === "bloqueado") {
+      await supabase.auth.signOut();
+      return { ok: false, erro: "Sua conta foi bloqueada. Contate um administrador." };
+    }
+    return { ok: true, user: perfilParaUsuario(perfil) };
   },
-  update(email, updates) {
-    const users = userStore.getAll();
-    const u = users.find(x => x.email === email.toLowerCase());
-    if (!u) return false;
-    Object.assign(u, updates);
-    userStore.save(users);
-    return true;
+
+  // Altera campos do perfil. A RLS e os gatilhos decidem o que é permitido.
+  async update(id, updates) {
+    const patch = {};
+    if ("nome" in updates)       patch.nome = updates.nome;
+    if ("role" in updates)       patch.role = updates.role;
+    if ("status" in updates)     patch.status = updates.status;
+    if ("permissoes" in updates) patch.permissoes = updates.permissoes;
+    if ("mustChangePassword" in updates) patch.must_change_password = updates.mustChangePassword;
+    if ("approvedBy" in updates) patch.approved_by = updates.approvedBy;
+    if ("approvedAt" in updates) patch.approved_at = updates.approvedAt;
+
+    const { error } = await supabase.from("profiles").update(patch).eq("id", id);
+    if (error) return { ok: false, erro: traduzErro(error.message) };
+    return { ok: true };
   },
-  remove(email) {
-    const users = userStore.getAll();
-    const u = users.find(x => x.email === email.toLowerCase());
-    if (!u || u.isFixed) return false;
-    userStore.save(users.filter(x => x.email !== email.toLowerCase()));
-    return true;
+
+  // Remove o acesso apagando o perfil. A conta em auth.users permanece — apagá-la
+  // exige chave secreta, que não pode existir no navegador. Sem perfil, o login é
+  // recusado, então o efeito prático é o mesmo.
+  async remove(id) {
+    const { error } = await supabase.from("profiles").delete().eq("id", id);
+    if (error) return { ok: false, erro: traduzErro(error.message) };
+    return { ok: true };
   },
-  countActiveAdmins() {
-    return userStore.getAll().filter(u => u.role === "admin" && u.status === "aprovado").length;
+
+  // Envia email de redefinição. Substitui a antiga senha temporária: um admin não
+  // pode definir a senha de outra pessoa sem chave secreta — e não deveria.
+  async enviarRedefinicao(email) {
+    const { error } = await supabase.auth.resetPasswordForEmail(
+      email.trim().toLowerCase(),
+      { redirectTo: window.location.origin }
+    );
+    if (error) return { ok: false, erro: traduzErro(error.message) };
+    return { ok: true };
   },
-  generateTempPassword() {
-    const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-    let p = "";
-    for (let i = 0; i < 8; i++) p += chars[Math.floor(Math.random() * chars.length)];
-    return p;
+
+  // Troca a senha do próprio usuário logado.
+  async trocarSenha(novaSenha) {
+    const { error } = await supabase.auth.updateUser({ password: novaSenha });
+    if (error) return { ok: false, erro: traduzErro(error.message) };
+    await supabase.from("profiles")
+      .update({ must_change_password: false })
+      .eq("id", (await supabase.auth.getSession()).data.session?.user?.id);
+    return { ok: true };
+  },
+
+  async countActiveAdmins() {
+    const { count, error } = await supabase
+      .from("profiles").select("id", { count: "exact", head: true })
+      .eq("role", "admin").eq("status", "aprovado");
+    if (error) return 0;
+    return count || 0;
+  },
+
+  async logout() {
+    await supabase.auth.signOut();
   }
 };
 
-// Solicitações de recuperação de senha
-const recoveryStore = {
-  getAll() {
-    try { const v = localStorage.getItem("ai-recovery-v1"); return v ? JSON.parse(v) : []; } catch { return []; }
-  },
-  save(list) {
-    try { localStorage.setItem("ai-recovery-v1", JSON.stringify(list)); } catch {}
-  },
-  add(email) {
-    const list = recoveryStore.getAll();
-    const filtered = list.filter(r => r.email !== email.toLowerCase());
-    filtered.push({ id: Date.now(), email: email.toLowerCase(), requestedAt: new Date().toISOString(), status: "pendente" });
-    recoveryStore.save(filtered);
-    return true;
-  },
-  resolve(id, resolvedBy) {
-    const list = recoveryStore.getAll();
-    const r = list.find(x => x.id === id);
-    if (r) { r.status = "resolvido"; r.resolvedBy = resolvedBy; r.resolvedAt = new Date().toISOString(); }
-    recoveryStore.save(list);
-  },
-  remove(id) {
-    recoveryStore.save(recoveryStore.getAll().filter(r => r.id !== id));
-  },
-  countPending() {
-    return recoveryStore.getAll().filter(r => r.status === "pendente").length;
-  }
-};
-
-// Log de ações administrativas
+// Log de ações administrativas — agora compartilhado entre todos os admins.
 const adminLogStore = {
-  getAll() {
-    try { const v = localStorage.getItem("ai-adminlog-v1"); return v ? JSON.parse(v) : []; } catch { return []; }
+  async getAll() {
+    const { data, error } = await supabase
+      .from("admin_logs").select("*").order("created_at", { ascending: false }).limit(500);
+    if (error) return [];
+    return (data || []).map(r => ({
+      id: r.id, ts: r.created_at, actor: r.actor,
+      action: r.acao, target: r.alvo, detail: r.detalhe || ""
+    }));
   },
-  save(list) {
-    try { localStorage.setItem("ai-adminlog-v1", JSON.stringify(list)); } catch {}
+  async add(actorEmail, action, targetEmail, detail = "") {
+    await supabase.from("admin_logs").insert({
+      actor: actorEmail, acao: action, alvo: targetEmail, detalhe: detail
+    });
+  }
+};
+
+// Lembra apenas o EMAIL para preencher a tela de login. A senha nunca é guardada —
+// a versão anterior gravava a senha em texto puro no localStorage, e quem abrisse o
+// painel do navegador conseguia lê-la. A sessão em si é mantida pelo Supabase.
+const sessionStore = {
+  saveEmail(email) {
+    try { localStorage.setItem("ai-last-email", String(email || "").trim().toLowerCase()); } catch {}
   },
-  add(actorEmail, action, targetEmail, detail = "") {
-    const list = adminLogStore.getAll();
-    list.push({ id: Date.now() + Math.random(), ts: new Date().toISOString(), actor: actorEmail, action, target: targetEmail, detail });
-    if (list.length > 500) list.splice(0, list.length - 500);
-    adminLogStore.save(list);
+  loadEmail() {
+    try { return localStorage.getItem("ai-last-email") || ""; } catch { return ""; }
+  },
+  clear() {
+    try { localStorage.removeItem("ai-last-email"); } catch {}
+    // limpa resíduo da versão antiga, que continha senha em texto puro
+    try { localStorage.removeItem("ai-session-v1"); } catch {}
   }
 };
 
@@ -211,23 +249,6 @@ const sanitizeForVisitor = (obras) => obras.map(o => ({
 }));
 
 // Sessão "lembrar acesso"
-const sessionStore = {
-  save(email, senha) {
-    try { localStorage.setItem("ai-session-v1", JSON.stringify({ email, senha, savedAt: Date.now() })); } catch {}
-  },
-  load() {
-    try {
-      const v = localStorage.getItem("ai-session-v1");
-      if (!v) return null;
-      const s = JSON.parse(v);
-      if (Date.now() - s.savedAt > 30 * 86400000) { localStorage.removeItem("ai-session-v1"); return null; }
-      return s;
-    } catch { return null; }
-  },
-  clear() {
-    try { localStorage.removeItem("ai-session-v1"); } catch {}
-  }
-};
 
 const TT = [
   {id:1,p:1,t:"Buscar e selecionar ponto comercial",w:0.02,s:0,d:5,dep:null},
@@ -1037,29 +1058,26 @@ function LandingScreen({ onAccess, onVisitor }) {
 
 // ─── LOGIN SCREEN ─────────────────────────────────────────────────────────────
 function LoginScreen({ onLogin, onSignup, onForgot }) {
-  const savedSession = sessionStore.load();
-  const [email, setEmail] = useState(savedSession?.email || "");
-  const [senha, setSenha] = useState(savedSession?.senha || "");
-  const [remember, setRemember] = useState(!!savedSession);
+  const [email, setEmail] = useState(sessionStore.loadEmail());
+  const [senha, setSenha] = useState("");
+  const [remember, setRemember] = useState(!!sessionStore.loadEmail());
   const [erro, setErro] = useState("");
   const [loading, setLoading] = useState(false);
   const isMobile = useIsMobile();
 
-  const handleLogin = () => {
+  const handleLogin = async () => {
     if (!email.trim() || !senha.trim()) { setErro("Preencha email e senha."); return; }
     setLoading(true);
     setErro("");
-    setTimeout(() => {
-      const res = userStore.authenticate(email, senha);
-      if (res.ok) {
-        if (remember) sessionStore.save(email.trim().toLowerCase(), senha.trim());
-        else sessionStore.clear();
-        onLogin(res.user);
-      } else {
-        setErro(res.erro);
-        setLoading(false);
-      }
-    }, 500);
+    const res = await userStore.authenticate(email, senha);
+    if (res.ok) {
+      if (remember) sessionStore.saveEmail(email);
+      else sessionStore.clear();
+      onLogin(res.user);
+    } else {
+      setErro(res.erro);
+      setLoading(false);
+    }
   };
 
   return (
@@ -1182,7 +1200,7 @@ function SignupScreen({ onBack, onCadastrar }) {
   const [success, setSuccess] = useState(false);
   const isMobile = useIsMobile();
 
-  const handleCadastro = () => {
+  const handleCadastro = async () => {
     setErro("");
     if (!nome.trim() || !email.trim() || !senha.trim() || !confirma.trim()) {
       setErro("Preencha todos os campos."); return;
@@ -1196,7 +1214,7 @@ function SignupScreen({ onBack, onCadastrar }) {
     if (senha.trim() !== confirma.trim()) {
       setErro("As senhas não coincidem."); return;
     }
-    const result = userStore.add(nome, email, senha);
+    const result = await userStore.add(nome, email, senha);
     if (!result.ok) { setErro(result.erro); return; }
     setSuccess(true);
     setTimeout(() => { onCadastrar && onCadastrar(); onBack(); }, 2000);
@@ -1322,28 +1340,32 @@ function ForgotPasswordScreen({ onBack }) {
   const [erro, setErro] = useState("");
   const isMobile = useIsMobile();
 
-  const handleEnviar = () => {
+  const [enviando, setEnviando] = useState(false);
+
+  // Agora envia email de verdade, pelo Supabase. O link volta para o próprio
+  // sistema, onde a pessoa define a nova senha — sem depender de admin nenhum.
+  const handleEnviar = async () => {
     const emailNorm = email.trim().toLowerCase();
     if (!emailNorm) { setErro("Digite seu email para continuar."); return; }
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailNorm)) { setErro("Email inválido."); return; }
     setErro("");
-    // Registra solicitação para os admins verem no painel
-    recoveryStore.add(emailNorm);
+    setEnviando(true);
+    const res = await userStore.enviarRedefinicao(emailNorm);
+    setEnviando(false);
+    if (!res.ok) { setErro(res.erro); return; }
     setStep("sent");
   };
 
   const openMailto = () => {
-    const adminEmails = FIXED_ADMINS.map(a => a.email).join(",");
-    const subject = encodeURIComponent("Solicitação de recuperação de senha — Alpha Implantações");
+    const subject = encodeURIComponent("Ajuda com acesso — Alpha Implantações");
     const body = encodeURIComponent(
       "Olá administradores,\n\n" +
-      "Solicito a recuperação de senha da minha conta no sistema Alpha Implantações.\n\n" +
+      "Não estou conseguindo redefinir a senha da minha conta no Alpha Implantações.\n\n" +
       "Email cadastrado: " + email.trim().toLowerCase() + "\n" +
-      "Data da solicitação: " + new Date().toLocaleString("pt-BR") + "\n\n" +
-      "Por favor, gerem uma nova senha temporária para meu acesso.\n\n" +
+      "Data: " + new Date().toLocaleString("pt-BR") + "\n\n" +
       "Obrigado(a)."
     );
-    window.location.href = "mailto:" + adminEmails + "?subject=" + subject + "&body=" + body;
+    window.location.href = "mailto:?subject=" + subject + "&body=" + body;
   };
 
   return (
@@ -1493,16 +1515,19 @@ function ChangePasswordScreen({ user, onDone, onLogout }) {
   const [erro, setErro] = useState("");
   const isMobile = useIsMobile();
 
-  const handleSave = () => {
+  const [salvando, setSalvando] = useState(false);
+
+  const handleSave = async () => {
     setErro("");
     if (!novaSenha || !confirma) { setErro("Preencha os dois campos."); return; }
     if (novaSenha.length < 6) { setErro("A senha deve ter pelo menos 6 caracteres."); return; }
     if (novaSenha !== confirma) { setErro("As senhas não coincidem."); return; }
-    if (novaSenha === user.senha) { setErro("A nova senha deve ser diferente da atual."); return; }
-    userStore.update(user.email, { senha: novaSenha, mustChangePassword: false });
-    // atualiza sessão salva se houver
-    if (sessionStore.load()) sessionStore.save(user.email, novaSenha);
-    onDone({ ...user, senha: novaSenha, mustChangePassword: false });
+    setSalvando(true);
+    // A senha nunca passa por aqui em texto: o Supabase recebe e guarda o hash.
+    const res = await userStore.trocarSenha(novaSenha);
+    setSalvando(false);
+    if (!res.ok) { setErro(res.erro); return; }
+    onDone({ ...user, mustChangePassword: false });
   };
 
   return (
@@ -1574,7 +1599,7 @@ function PendingApprovalScreen({ user, onLogout }) {
         </p>
         <div style={{ background: "rgba(250,246,241,.05)", border: "1px solid rgba(196,164,120,.18)", borderRadius: 12, padding: isMobile ? "18px" : "22px", marginBottom: 24, textAlign: "left" }}>
           <div style={{ fontSize: 10, fontWeight: 700, color: "rgba(196,164,120,.8)", textTransform: "uppercase", letterSpacing: "0.8px", marginBottom: 12, fontFamily: "'Montserrat',sans-serif" }}>Administradores do sistema</div>
-          {FIXED_ADMINS.filter(a => !a.email.startsWith("admin@")).map(a => (
+          {ADMIN_CONTATOS.map(a => (
             <div key={a.email} style={{ fontSize: 12, color: "rgba(245,235,224,.7)", fontFamily: "'Montserrat',sans-serif", marginBottom: 6 }}>
               👤 <strong style={{ color: "#c4a478" }}>{a.nome}</strong> · {a.email}
             </div>
@@ -1606,128 +1631,109 @@ function UsuariosView({ currentUser, obras, isMobile, refreshKey, onRefresh }) {
   const [novoAdm, setNovoAdm] = useState({ nome: "", email: "", senha: "" });
   const [admMsg, setAdmMsg] = useState("");
 
-  useEffect(() => {
-    setUsers(userStore.getAll());
-    setRecoveries(recoveryStore.getAll());
-    setLogs(adminLogStore.getAll());
-  }, [refreshKey]);
+  const [carregando, setCarregando] = useState(true);
 
-  const reload = () => {
-    setUsers(userStore.getAll());
-    setRecoveries(recoveryStore.getAll());
-    setLogs(adminLogStore.getAll());
-    onRefresh && onRefresh();
+  const carregar = async () => {
+    setCarregando(true);
+    const [us, lg] = await Promise.all([userStore.getAll(), adminLogStore.getAll()]);
+    setUsers(us);
+    setLogs(lg);
+    setCarregando(false);
   };
 
-  const logAction = (action, target, detail = "") => {
+  useEffect(() => { carregar(); /* eslint-disable-next-line */ }, [refreshKey]);
+
+  const reload = async () => { await carregar(); onRefresh && onRefresh(); };
+
+  const logAction = (action, target, detail = "") =>
     adminLogStore.add(currentUser.email, action, target, detail);
+
+  // Os handlers recebem email (como o JSX já chamava) e resolvem o id internamente,
+  // porque no banco a chave é o id do usuário, não o email.
+  const idDe = (email) => users.find(x => x.email === email)?.id;
+
+  const aplicar = async (email, updates, acao, detalhe = "") => {
+    const id = idDe(email);
+    if (!id) { alert("Usuário não encontrado. Recarregando a lista."); await reload(); return; }
+    const r = await userStore.update(id, updates);
+    if (!r.ok) { alert(r.erro); return; }
+    await logAction(acao, email, detalhe);
+    await reload();
   };
 
-  const approve = (email) => {
+  const approve = async (email) => {
     const u = users.find(x => x.email === email);
-    userStore.update(email, {
+    await aplicar(email, {
       status: "aprovado",
       approvedBy: currentUser.email, approvedAt: new Date().toISOString(),
       permissoes: { todas: true, obras: [], viewOnly: false }
-    });
-    logAction("aprovou cadastro", email, u?.nome || "");
-    reload();
-  };
-  const reject = (email) => {
-    if (!confirm("Rejeitar este cadastro? Esta ação não pode ser desfeita.")) return;
-    userStore.remove(email);
-    logAction("rejeitou cadastro", email);
-    reload();
-  };
-  const block = (email) => {
-    if (email === currentUser.email) { alert("Você não pode bloquear sua própria conta."); return; }
-    userStore.update(email, { status: "bloqueado" });
-    logAction("bloqueou usuário", email);
-    reload();
-  };
-  const unblock = (email) => {
-    userStore.update(email, { status: "aprovado" });
-    logAction("desbloqueou usuário", email);
-    reload();
-  };
-  const del = (email) => {
-    if (email === currentUser.email) { alert("Você não pode excluir sua própria conta."); return; }
-    if (!confirm("Excluir permanentemente este usuário?")) return;
-    userStore.remove(email);
-    logAction("excluiu usuário", email);
-    reload();
-  };
-  const promoteAdmin = (email) => {
-    userStore.update(email, { role: "admin", permissoes: { todas: true, obras: [], viewOnly: false } });
-    logAction("promoveu a admin", email);
-    reload();
-  };
-  const demoteAdmin = (email) => {
-    if (email === currentUser.email) { alert("Você não pode rebaixar sua própria conta."); return; }
-    if (userStore.countActiveAdmins() <= 1) { alert("Não é possível rebaixar — o sistema deve ter ao menos um administrador ativo."); return; }
-    userStore.update(email, { role: "user" });
-    logAction("rebaixou admin a usuário", email);
-    reload();
-  };
-  const resetPassword = (u) => {
-    const newPass = userStore.generateTempPassword();
-    setResetting({ user: u, newPassword: newPass });
-    userStore.update(u.email, { senha: newPass, mustChangePassword: true });
-    logAction("redefiniu senha", u.email);
-    reload();
-  };
-  const resolveRecovery = (rec) => {
-    const u = users.find(x => x.email === rec.email);
-    if (!u) { alert("Usuário não encontrado."); recoveryStore.remove(rec.id); reload(); return; }
-    resetPassword(u);
-    recoveryStore.resolve(rec.id, currentUser.email);
-    reload();
-  };
-  const dismissRecovery = (id) => {
-    if (!confirm("Descartar esta solicitação?")) return;
-    recoveryStore.remove(id);
-    reload();
+    }, "aprovou cadastro", u?.nome || "");
   };
 
-  const savePermissoes = (email, permissoes) => {
-    userStore.update(email, { permissoes });
-    logAction("alterou permissões", email, JSON.stringify(permissoes));
-    reload();
+  const reject = async (email) => {
+    if (!window.confirm("Rejeitar este cadastro? O acesso é removido e não pode ser desfeito.")) return;
+    const id = idDe(email);
+    if (!id) return;
+    const r = await userStore.remove(id);
+    if (!r.ok) { alert(r.erro); return; }
+    await logAction("rejeitou cadastro", email);
+    await reload();
+  };
+
+  const block = async (email) => {
+    if (email === currentUser.email) { alert("Você não pode bloquear sua própria conta."); return; }
+    await aplicar(email, { status: "bloqueado" }, "bloqueou usuário");
+  };
+
+  const unblock = async (email) =>
+    aplicar(email, { status: "aprovado" }, "desbloqueou usuário");
+
+  const del = async (email) => {
+    if (email === currentUser.email) { alert("Você não pode excluir sua própria conta."); return; }
+    if (!window.confirm("Remover o acesso deste usuário permanentemente?")) return;
+    const id = idDe(email);
+    if (!id) return;
+    const r = await userStore.remove(id);
+    if (!r.ok) { alert(r.erro); return; }
+    await logAction("excluiu usuário", email);
+    await reload();
+  };
+
+  const promoteAdmin = async (email) =>
+    aplicar(email, { role: "admin", permissoes: { todas: true, obras: [], viewOnly: false } }, "promoveu a admin");
+
+  const demoteAdmin = async (email) => {
+    if (email === currentUser.email) { alert("Você não pode rebaixar sua própria conta."); return; }
+    const n = await userStore.countActiveAdmins();
+    if (n <= 1) { alert("Não é possível rebaixar — o sistema deve ter ao menos um administrador ativo."); return; }
+    await aplicar(email, { role: "user" }, "rebaixou admin a usuário");
+  };
+
+  // Antes gerava uma senha temporária e a mostrava na tela. Não é mais possível nem
+  // desejável: definir a senha de outra pessoa exige a chave secreta do Supabase, que
+  // jamais pode ir para o navegador. Agora envia o link oficial de redefinição para o
+  // email da pessoa — ninguém, nem o admin, chega a ver a senha dela.
+  const resetPassword = async (u) => {
+    if (!window.confirm("Enviar link de redefinição de senha para " + u.email + "?")) return;
+    const r = await userStore.enviarRedefinicao(u.email);
+    if (!r.ok) { alert(r.erro); return; }
+    setResetting({ user: u, enviado: true });
+    await logAction("enviou link de redefinição", u.email);
+  };
+
+  const savePermissoes = async (email, permissoes) => {
+    await aplicar(email, { permissoes }, "alterou permissões", JSON.stringify(permissoes));
     setEditing(null);
   };
 
+  // Criar conta para outra pessoa não é possível a partir do navegador: a chamada de
+  // cadastro trocaria a sessão do admin pela do novo usuário, e a API administrativa
+  // do Supabase exige a chave secreta. O fluxo correto é o de aprovação, que já existe.
   const createUser = () => {
-    setUserMsg("");
-    if (!creatingUser.nome || !creatingUser.email || !creatingUser.senha) { setUserMsg("⚠ Preencha todos os campos."); return; }
-    if (creatingUser.senha.length < 6) { setUserMsg("⚠ Senha mínima de 6 caracteres."); return; }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(creatingUser.email)) { setUserMsg("⚠ Email inválido."); return; }
-    const r = userStore.add(creatingUser.nome, creatingUser.email, creatingUser.senha, {
-      role: "user", status: "aprovado",
-      permissoes: { todas: true, obras: [], viewOnly: false },
-      mustChangePassword: true
-    });
-    if (!r.ok) { setUserMsg("⚠ " + r.erro); return; }
-    logAction("criou usuário", creatingUser.email, creatingUser.nome);
-    setUserMsg("✅ Usuário criado! Senha inicial: " + creatingUser.senha + " (será trocada no primeiro login)");
-    setCreatingUser({ nome: "", email: "", senha: "" });
-    reload();
+    setUserMsg("⚠ Criação direta não disponível: peça à pessoa para se cadastrar na tela de login. O cadastro aparece aqui em Pendentes para você aprovar e definir as permissões.");
   };
-
   const createAdmin = () => {
-    setAdmMsg("");
-    if (!novoAdm.nome || !novoAdm.email || !novoAdm.senha) { setAdmMsg("⚠ Preencha todos os campos."); return; }
-    if (novoAdm.senha.length < 6) { setAdmMsg("⚠ Senha mínima de 6 caracteres."); return; }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(novoAdm.email)) { setAdmMsg("⚠ Email inválido."); return; }
-    const r = userStore.add(novoAdm.nome, novoAdm.email, novoAdm.senha, {
-      role: "admin", status: "aprovado",
-      permissoes: { todas: true, obras: [], viewOnly: false },
-      mustChangePassword: true
-    });
-    if (!r.ok) { setAdmMsg("⚠ " + r.erro); return; }
-    logAction("criou admin", novoAdm.email, novoAdm.nome);
-    setAdmMsg("✅ Administrador criado! Senha inicial: " + novoAdm.senha + " (será trocada no primeiro login)");
-    setNovoAdm({ nome: "", email: "", senha: "" });
-    reload();
+    setAdmMsg("⚠ Para criar um administrador: aprove o cadastro da pessoa na aba Pendentes e depois use \"Promover a admin\". Para criar contas em lote, use Authentication → Users no painel do Supabase.");
   };
 
   const pendentes = users.filter(u => u.status === "pendente");
@@ -1843,7 +1849,7 @@ function UsuariosView({ currentUser, obras, isMobile, refreshKey, onRefresh }) {
           <div style={{ marginBottom: 12 }}>
             <label style={{ display: "block", fontSize: 10, fontWeight: 700, color: B.caramelo, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: 4, fontFamily: "'Montserrat',sans-serif" }}>Senha inicial</label>
             <PasswordInput value={creatingUser.senha} onChange={v => setCreatingUser({ ...creatingUser, senha: v })} placeholder="Mínimo 6 caracteres" />
-            <button onClick={() => setCreatingUser({ ...creatingUser, senha: userStore.generateTempPassword() })} style={{ marginTop: 6, background: "none", border: "none", color: B.caramelo, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "'Montserrat',sans-serif", padding: 0 }}>🎲 Gerar senha aleatória</button>
+            <button onClick={() => setUserMsg("⚠ Criação direta não disponível — veja a orientação acima.")} style={{ marginTop: 6, background: "none", border: "none", color: B.caramelo, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "'Montserrat',sans-serif", padding: 0 }}>🎲 Gerar senha aleatória</button>
           </div>
           {userMsg && <div style={{ padding: "9px 12px", borderRadius: 6, fontSize: 12, fontWeight: 600, background: userMsg.startsWith("✅") ? "#e8f5e1" : "#fdecea", color: userMsg.startsWith("✅") ? B.verde : B.vermelho, marginBottom: 10, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.5 }}>{userMsg}</div>}
           <Btn full color={B.verde} onClick={createUser}>+ Criar Usuário</Btn>
@@ -1859,7 +1865,7 @@ function UsuariosView({ currentUser, obras, isMobile, refreshKey, onRefresh }) {
           <div style={{ marginBottom: 12 }}>
             <label style={{ display: "block", fontSize: 10, fontWeight: 700, color: B.caramelo, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: 4, fontFamily: "'Montserrat',sans-serif" }}>Senha inicial</label>
             <PasswordInput value={novoAdm.senha} onChange={v => setNovoAdm({ ...novoAdm, senha: v })} placeholder="Mínimo 6 caracteres" />
-            <button onClick={() => setNovoAdm({ ...novoAdm, senha: userStore.generateTempPassword() })} style={{ marginTop: 6, background: "none", border: "none", color: B.caramelo, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "'Montserrat',sans-serif", padding: 0 }}>🎲 Gerar senha aleatória</button>
+            <button onClick={() => setAdmMsg("⚠ Criação direta não disponível — veja a orientação acima.")} style={{ marginTop: 6, background: "none", border: "none", color: B.caramelo, fontSize: 11, fontWeight: 700, cursor: "pointer", fontFamily: "'Montserrat',sans-serif", padding: 0 }}>🎲 Gerar senha aleatória</button>
           </div>
           {admMsg && <div style={{ padding: "9px 12px", borderRadius: 6, fontSize: 12, fontWeight: 600, background: admMsg.startsWith("✅") ? "#e8f5e1" : "#fdecea", color: admMsg.startsWith("✅") ? B.verde : B.vermelho, marginBottom: 10, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.5 }}>{admMsg}</div>}
           <Btn full color={B.dourado} onClick={createAdmin}>👑 Criar Administrador</Btn>
@@ -2971,7 +2977,11 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
   };
 
   // ═══ BACKUP COMPLETO ═══════════════════════════════════════════════════════
-  const doFullBackup = () => {
+  const doFullBackup = async () => {
+    // Usuários e log administrativo agora vêm do banco, então a leitura é assíncrona.
+    const [usersDb, adminLogsDb] = await Promise.all([
+      userStore.getAll(), adminLogStore.getAll()
+    ]);
     const backup = {
       _meta: {
         version: "v2.7-backup",
@@ -2987,9 +2997,8 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
       templates: templates || [],
       agend: agend || null,
       // Também salvo os usuários e configurações administrativas
-      users: userStore.getAll(),
-      recoveries: recoveryStore.getAll(),
-      adminLogs: adminLogStore.getAll()
+      users: usersDb,
+      adminLogs: adminLogsDb
     };
     const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -3273,7 +3282,6 @@ export default function App() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [userRefresh, setUserRefresh] = useState(0);
 
-  useEffect(() => { userStore.init(); }, []);
 
   useEffect(() => {
     (async () => {
@@ -3310,8 +3318,8 @@ export default function App() {
   const handleApplyTemplate = useCallback((obra, template) => {
     handleUpdate(applyTemplateToObra(obra, template));
   }, [handleUpdate]);
-  const handleLogout = () => {
-    sessionStore.clear();
+  const handleLogout = async () => {
+    await userStore.logout();
     setUser(null); setView("home"); setSidebarOpen(false); setScreen("landing");
   };
   const handleVisitor = () => {
@@ -3331,12 +3339,49 @@ export default function App() {
     setUserRefresh(x => x + 1);
   };
 
+  // Restaura a sessão ao abrir ou recarregar a página, e trata o retorno do link de
+  // recuperação de senha enviado por email. Sem isto, um F5 jogaria o usuário de volta
+  // para a landing mesmo com a sessão viva, e o link do email não levaria a lugar nenhum.
+  const [authPronto, setAuthPronto] = useState(false);
+  useEffect(() => {
+    let vivo = true;
+
+    (async () => {
+      const perfil = await userStore.getCurrent();
+      if (!vivo) return;
+      if (perfil) {
+        setUser(perfil);
+        if (perfil.status === "pendente") setScreen("pending");
+        else if (perfil.status === "bloqueado") { await userStore.logout(); setUser(null); setScreen("landing"); }
+        else if (perfil.mustChangePassword) setScreen("change-password");
+        else setScreen("app");
+      }
+      setAuthPronto(true);
+    })();
+
+    const { data: sub } = supabase.auth.onAuthStateChange(async (evento) => {
+      if (!vivo) return;
+      if (evento === "PASSWORD_RECOVERY") {
+        // Chegou pelo link do email: leva direto para definir a nova senha.
+        const perfil = await userStore.getCurrent();
+        setUser(perfil || { nome: "", email: "", permissoes: {} });
+        setScreen("change-password");
+      } else if (evento === "SIGNED_OUT") {
+        setUser(null);
+        setScreen("landing");
+      }
+    });
+
+    return () => { vivo = false; sub?.subscription?.unsubscribe(); };
+    // eslint-disable-next-line
+  }, []);
+
   const obrasVisiveis = useMemo(() => {
     const filtered = visibleObras(user, obras);
     return user?.isVisitor ? sanitizeForVisitor(filtered) : filtered;
   }, [user, obras]);
   const alertCount = user?.isVisitor ? 0 : obrasVisiveis.reduce((a, o) => a + o.tarefas.filter(t => t.status === "Atrasado" || (daysLeft(t, o.elap) <= 3 && t.status !== "Concluído")).length, 0);
-  const recoveryCount = isAdmin(user) ? recoveryStore.countPending() : 0;
+  const recoveryCount = 0; // recuperação agora é automática por email
 
   // ── Screens ────────────────────────────────────────────────────────────────
   if (screen === "landing") return (
