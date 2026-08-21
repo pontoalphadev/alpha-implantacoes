@@ -791,7 +791,7 @@ function PasswordInput({ value, onChange, placeholder, onEnter, dark }) {
 }
 
 // ─── FILE HELPERS ────────────────────────────────────────────────────────────
-const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+const MAX_FILE_SIZE = 50 * 1024 * 1024; // 50 MB — o Storage substituiu o teto de ~5 MB do localStorage
 
 const fileTypeGroup = (mime) => {
   if (!mime) return "other";
@@ -812,7 +812,85 @@ const readFileAsBase64 = (file) => new Promise((resolve, reject) => {
 });
 
 // ─── FILE VIEWER MODAL ───────────────────────────────────────────────────────
+// ─── ANEXOS NO STORAGE ───────────────────────────────────────────────────────
+// Os arquivos saem do base64 dentro do JSON da obra e vão para o bucket "anexos".
+// O caminho é <obraId>/<escopo>/<uuid>-<nome>, e a primeira pasta é o que a
+// política do banco usa para decidir quem pode ver: a permissão do anexo é a
+// mesma da obra.
+//
+// COMPATIBILIDADE: arquivos antigos têm o campo `data` (base64) e continuam
+// funcionando sem conversão. Os novos têm `path`. O visualizador aceita os dois,
+// então o backup do Ricardo — que carrega base64 — abre normalmente.
+const BUCKET_ANEXOS = "anexos";
+
+const fileStore = {
+  // Nome seguro: sem acento, sem espaço, sem caractere que o Storage recuse.
+  nomeSeguro(nome) {
+    const limpo = String(nome || "arquivo")
+      .normalize("NFD").replace(new RegExp("[\\u0300-\\u036f]", "g"), "")
+      .replace(/[^a-zA-Z0-9._-]/g, "_")
+      .replace(/_+/g, "_")
+      .slice(-80);
+    const id = (crypto?.randomUUID?.() || String(Date.now()) + Math.random().toString(36).slice(2)).slice(0, 8);
+    return id + "-" + limpo;
+  },
+
+  async enviar(file, obraId, escopo) {
+    if (!obraId) return { ok: false, erro: "Obra não identificada — recarregue a página." };
+    const caminho = obraId + "/" + (escopo || "obra") + "/" + fileStore.nomeSeguro(file.name);
+    const { error } = await supabase.storage
+      .from(BUCKET_ANEXOS)
+      .upload(caminho, file, { contentType: file.type || "application/octet-stream", upsert: false });
+    if (error) {
+      const m = String(error.message || "");
+      if (/exceeded the maximum allowed size|payload too large/i.test(m))
+        return { ok: false, erro: "Arquivo maior que o limite do servidor. Reduza o tamanho." };
+      if (/new row violates row-level security|not authorized|denied/i.test(m))
+        return { ok: false, erro: "Você não tem permissão para anexar arquivos nesta obra." };
+      return { ok: false, erro: m };
+    }
+    return { ok: true, path: caminho };
+  },
+
+  // O bucket é privado: o acesso é por URL assinada, válida por 1 hora.
+  async urlAssinada(caminho) {
+    const { data, error } = await supabase.storage
+      .from(BUCKET_ANEXOS).createSignedUrl(caminho, 3600);
+    if (error || !data?.signedUrl)
+      return { ok: false, erro: "Não foi possível abrir o arquivo: " + (error?.message || "sem URL") };
+    return { ok: true, url: data.signedUrl };
+  },
+
+  async apagar(caminho) {
+    if (!caminho) return { ok: true }; // arquivo antigo em base64: nada no Storage
+    const { error } = await supabase.storage.from(BUCKET_ANEXOS).remove([caminho]);
+    if (error) return { ok: false, erro: error.message };
+    return { ok: true };
+  }
+};
+
 function FileViewer({ file, onClose }) {
+  const [url, setUrl] = useState(null);
+  const [erroUrl, setErroUrl] = useState("");
+
+  useEffect(() => {
+    let vivo = true;
+    setUrl(null); setErroUrl("");
+    (async () => {
+      if (!file) return;
+      // Arquivo antigo (base64 no JSON, vindo de backup): a própria string é a fonte.
+      if (file.data) { if (vivo) setUrl(file.data); return; }
+      if (file.path) {
+        const r = await fileStore.urlAssinada(file.path);
+        if (!vivo) return;
+        if (r.ok) setUrl(r.url); else setErroUrl(r.erro);
+      } else if (vivo) {
+        setErroUrl("Arquivo sem origem registrada.");
+      }
+    })();
+    return () => { vivo = false; };
+  }, [file]);
+
   if (!file) return null;
   const group = fileTypeGroup(file.tipo);
   return (
@@ -825,18 +903,20 @@ function FileViewer({ file, onClose }) {
           <div style={{ fontSize: 14, fontWeight: 700, fontFamily: "'Montserrat',sans-serif", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{fileIcon(file.tipo)} {file.nome}</div>
           <div style={{ fontSize: 10, color: "rgba(255,255,255,.5)", fontFamily: "'Montserrat',sans-serif", marginTop: 2 }}>{fBytes(file.tamanho)} · {file.tipo}</div>
         </div>
-        <a href={file.data} download={file.nome} onClick={e => e.stopPropagation()} style={{ padding: "7px 12px", borderRadius: 8, background: B.dourado, color: B.cafe, fontSize: 11, fontWeight: 700, textDecoration: "none", fontFamily: "'Montserrat',sans-serif" }}>⬇ Baixar</a>
+        <a href={url || "#"} download={file.nome} onClick={e => { e.stopPropagation(); if (!url) e.preventDefault(); }} style={{ padding: "7px 12px", borderRadius: 8, background: B.dourado, color: B.cafe, fontSize: 11, fontWeight: 700, textDecoration: "none", fontFamily: "'Montserrat',sans-serif" }}>⬇ Baixar</a>
         <button onClick={onClose} style={{ background: "rgba(255,255,255,.15)", border: "none", color: "white", width: 36, height: 36, borderRadius: 8, cursor: "pointer", fontSize: 18 }}>✕</button>
       </div>
       <div onClick={e => e.stopPropagation()} style={{ flex: 1, display: "flex", alignItems: "center", justifyContent: "center", overflow: "auto", minHeight: 0 }}>
-        {group === "image" && <img src={file.data} alt={file.nome} style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", borderRadius: 8 }} />}
-        {group === "video" && <video src={file.data} controls style={{ maxWidth: "100%", maxHeight: "100%", borderRadius: 8 }} />}
-        {group === "pdf" && <embed src={file.data} type="application/pdf" style={{ width: "100%", height: "100%", minHeight: 400, borderRadius: 8 }} />}
-        {group === "other" && (
+        {!url && !erroUrl && <div style={{ color: "rgba(255,255,255,.7)", fontFamily: "'Montserrat',sans-serif", fontSize: 13 }}>⏳ Carregando arquivo...</div>}
+        {erroUrl && <div style={{ color: "#ffb4a8", fontFamily: "'Montserrat',sans-serif", fontSize: 13, textAlign: "center", padding: 24 }}>⚠ {erroUrl}</div>}
+        {url && group === "image" && <img src={url} alt={file.nome} style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", borderRadius: 8 }} />}
+        {url && group === "video" && <video src={url} controls style={{ maxWidth: "100%", maxHeight: "100%", borderRadius: 8 }} />}
+        {url && group === "pdf" && <embed src={url} type="application/pdf" style={{ width: "100%", height: "100%", minHeight: 400, borderRadius: 8 }} />}
+        {url && group === "other" && (
           <div style={{ textAlign: "center", color: "white", fontFamily: "'Montserrat',sans-serif", padding: 40 }}>
             <div style={{ fontSize: 56, marginBottom: 12 }}>📎</div>
             <div style={{ fontSize: 14, marginBottom: 14 }}>Pré-visualização não disponível</div>
-            <a href={file.data} download={file.nome} style={{ padding: "10px 18px", background: B.dourado, color: B.cafe, borderRadius: 8, fontSize: 12, fontWeight: 700, textDecoration: "none" }}>⬇ Baixar arquivo</a>
+            <a href={url} download={file.nome} style={{ padding: "10px 18px", background: B.dourado, color: B.cafe, borderRadius: 8, fontSize: 12, fontWeight: 700, textDecoration: "none" }}>⬇ Baixar arquivo</a>
           </div>
         )}
       </div>
@@ -845,37 +925,45 @@ function FileViewer({ file, onClose }) {
 }
 
 // ─── FILE MANAGER (upload + list + view + delete) ────────────────────────────
-function FileManager({ arquivos = [], onChange, user, readOnly, compact }) {
+function FileManager({ arquivos = [], onChange, user, readOnly, compact, obraId, escopo }) {
   const [viewing, setViewing] = useState(null);
   const [error, setError] = useState("");
+  const [enviando, setEnviando] = useState(0);
 
   const handleFiles = async (files) => {
     setError("");
     const list = Array.from(files);
     const newItems = [];
+    setEnviando(list.length);
     for (const f of list) {
       if (f.size > MAX_FILE_SIZE) {
-        setError(`"${f.name}" excede o limite de 5 MB.`);
+        setError(`"${f.name}" excede o limite de 50 MB.`);
+        setEnviando(n => n - 1);
         continue;
       }
-      try {
-        const data = await readFileAsBase64(f);
-        newItems.push({
-          id: Date.now() + Math.random(),
-          nome: f.name, tipo: f.type, tamanho: f.size,
-          data, uploadedAt: new Date().toISOString(),
-          uploadedBy: user?.email || "desconhecido"
-        });
-      } catch { setError("Erro ao ler arquivo."); }
+      // Vai para o Storage, não mais para dentro do JSON da obra. O registro
+      // guarda só o caminho — leve, e sem o teto de armazenamento do navegador.
+      const r = await fileStore.enviar(f, obraId, escopo);
+      setEnviando(n => n - 1);
+      if (!r.ok) { setError(`"${f.name}": ${r.erro}`); continue; }
+      newItems.push({
+        id: Date.now() + Math.random(),
+        nome: f.name, tipo: f.type, tamanho: f.size,
+        path: r.path, uploadedAt: new Date().toISOString(),
+        uploadedBy: user?.email || "desconhecido"
+      });
     }
-    if (newItems.length) {
-      try { onChange([...arquivos, ...newItems]); }
-      catch { setError("Armazenamento cheio. Remova arquivos antigos."); }
-    }
+    if (newItems.length) onChange([...arquivos, ...newItems]);
   };
 
-  const remove = (id) => {
-    if (!confirm("Remover este arquivo?")) return;
+  const remove = async (id) => {
+    const alvo = arquivos.find(a => a.id === id);
+    if (!window.confirm("Remover este arquivo? Esta ação não pode ser desfeita.")) return;
+    // Apaga do Storage também, senão o arquivo ficaria órfão ocupando espaço.
+    if (alvo?.path) {
+      const r = await fileStore.apagar(alvo.path);
+      if (!r.ok) { setError("Não foi possível apagar no servidor: " + r.erro); return; }
+    }
     onChange(arquivos.filter(a => a.id !== id));
   };
 
@@ -886,9 +974,10 @@ function FileManager({ arquivos = [], onChange, user, readOnly, compact }) {
           <label style={{ display: "block", cursor: "pointer", border: "2px dashed " + B.creme, borderRadius: 10, padding: compact ? "12px" : "20px", textAlign: "center", background: B.offwhite }}>
             <div style={{ fontSize: compact ? 18 : 24, marginBottom: 4 }}>📤</div>
             <div style={{ fontSize: compact ? 11 : 13, fontWeight: 700, color: B.caramelo, fontFamily: "'Montserrat',sans-serif" }}>Adicionar arquivo</div>
-            <div style={{ fontSize: 10, color: B.cinza, marginTop: 3, fontFamily: "'Montserrat',sans-serif" }}>PDF, imagem ou vídeo · máx 5 MB</div>
+            <div style={{ fontSize: 10, color: B.cinza, marginTop: 3, fontFamily: "'Montserrat',sans-serif" }}>PDF, imagem ou vídeo · máx 50 MB</div>
             <input type="file" multiple accept="image/*,video/*,application/pdf" onChange={e => handleFiles(e.target.files)} style={{ display: "none" }} />
           </label>
+          {enviando > 0 && <div style={{ background: "#fff8e6", color: B.caramelo, padding: "8px 12px", borderRadius: 6, fontSize: 11, marginTop: 8, fontFamily: "'Montserrat',sans-serif", fontWeight: 700 }}>⏳ Enviando {enviando} arquivo(s)...</div>}
           {error && <div style={{ background: "#fdecea", color: B.vermelho, padding: "8px 12px", borderRadius: 6, fontSize: 11, marginTop: 8, fontFamily: "'Montserrat',sans-serif", fontWeight: 600 }}>⚠ {error}</div>}
         </div>
       )}
@@ -2552,6 +2641,8 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user, templates,
                           onChange={(arquivos) => saveTask(tk.id, { arquivos })}
                           user={user}
                           readOnly={readOnly}
+                          obraId={obra.id}
+                          escopo={"tarefa-" + tk.id}
                           compact
                         />
                       </div>
@@ -2598,6 +2689,8 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user, templates,
             onChange={(arquivos) => onUpdate({ ...obra, arquivos })}
             user={user}
             readOnly={readOnly}
+            obraId={obra.id}
+            escopo="obra"
           />
         </div>
       )}
