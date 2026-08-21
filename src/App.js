@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import * as XLSX from "xlsx";
 
 const B = {
   cafe:"#2c1810", marrom:"#4a3020", caramelo:"#8b6f4e", dourado:"#c4a478",
@@ -369,6 +370,96 @@ function makeObra(id, nome, cidade, endereco, baseDateStr, resp, prog, ex = {}) 
   return recalc(o);
 }
 
+// Lista de templates selecionáveis: o "Template Padrão" (id 0) é sintético — mesma lista mostrada em Configurações → Templates
+function getTemplateOptions(templates) {
+  return [{ id: 0, nome: "Template Padrão", descricao: "37 tarefas oficiais Ponto Alpha", tarefas: TT }, ...templates];
+}
+
+// Normaliza o texto livre da coluna "Status" da planilha para um dos status canônicos do
+// sistema. Usado SOMENTE como status inicial de tarefas novas — nunca sobrescreve o status
+// de uma tarefa que já existe (ver applyTemplateToObra).
+function normalizeTemplateStatus(raw) {
+  const v = String(raw || "").normalize("NFD").replace(new RegExp("[\\u0300-\\u036f]", "g"), "").trim().toLowerCase();
+  if (!v) return "Não Iniciado";
+  if (v.includes("conclu")) return "Concluído";
+  if (v.includes("atras")) return "Atrasado";
+  if (v.includes("andamento")) return "Em Andamento";
+  return "Não Iniciado";
+}
+
+// Extrai os campos de uma tarefa de template (colunas da planilha: Item, Descrição / Detalhamento,
+// Responsável, Status, Data Prevista, Data Conclusão, Observações, Área) + campos internos de
+// agendamento/peso (mantidos com defaults neutros — não vêm da planilha, mas o Gantt/priorização
+// dependem deles). Campos ausentes/vazios na planilha viram "" (nunca undefined, nunca erro, nunca valor fictício).
+function normalizeTemplateTask(tk) {
+  return {
+    id: tk.id,
+    t: tk.t || "",
+    bloco: tk.bloco || "",
+    descricao: tk.descricao || "",
+    responsavel: tk.responsavel || "",
+    statusTemplate: normalizeTemplateStatus(tk.status),
+    dataPrevista: tk.dataPrevista || "",
+    dataConclusao: tk.dataConclusao || "",
+    observacoes: tk.observacoes || "",
+    area: tk.area || "",
+    p: tk.p ?? 1, w: tk.w ?? 0.02, s: tk.s ?? 0, d: tk.d ?? 5, dep: tk.dep ?? null
+  };
+}
+
+// Normaliza o título de uma tarefa (coluna "Item") apenas para fins de CORRESPONDÊNCIA entre
+// o template antigo e o novo (tolera diferença de maiúsculas/minúsculas, acentos e espaços
+// extras) — nunca altera o texto exibido, que continua sendo o valor real de "Item".
+function normalizeMatchKey(text) {
+  return String(text || "").normalize("NFD").replace(new RegExp("[\\u0300-\\u036f]", "g"), "").toLowerCase().trim().replace(/\s+/g, " ");
+}
+
+// Aplica/troca o template de tarefas de uma implantação já existente. A troca é uma
+// SINCRONIZAÇÃO: o novo template define o conjunto final de tarefas e seus dados; a
+// correspondência com as tarefas antigas é feita pelo título ("Item"), não pelo Nº/id
+// (a mesma tarefa pode mudar de Nº entre uma versão e outra do template).
+// Regra crítica: quando uma tarefa do novo template corresponde (mesmo "Item") a uma tarefa
+// que já existia, o andamento é preservado — status, progresso, comentário, custos e arquivos
+// vêm exclusivamente da tarefa antiga, mesmo que a planilha tenha uma coluna "Status" própria
+// (essa coluna só é usada como status inicial de tarefas realmente novas). Os demais dados
+// (título, bloco, descrição, responsável, datas, observações, área, agendamento/peso) são
+// sempre atualizados a partir do template. Tarefas do template antigo sem correspondência no novo
+// são removidas da implantação; tarefas do novo template sem correspondência são criadas.
+function applyTemplateToObra(obra, template) {
+  const existingByTitle = new Map();
+  obra.tarefas.forEach(t => {
+    const key = normalizeMatchKey(t.t);
+    if (key) existingByTitle.set(key, t);
+  });
+  const tarefas = template.tarefas.map(raw => {
+    const tpl = normalizeTemplateTask(raw);
+    const key = normalizeMatchKey(tpl.t);
+    const existente = key ? existingByTitle.get(key) : undefined;
+    if (existente) {
+      existingByTitle.delete(key); // consome a correspondência: um 2º "Item" igual no template vira tarefa nova, não duplica o mesmo andamento
+      return {
+        ...existente,
+        id: tpl.id, t: tpl.t, bloco: tpl.bloco, descricao: tpl.descricao, responsavel: tpl.responsavel,
+        dataPrevista: tpl.dataPrevista, dataConclusao: tpl.dataConclusao,
+        observacoes: tpl.observacoes, area: tpl.area,
+        p: tpl.p, w: tpl.w, s: tpl.s, d: tpl.d, dep: tpl.dep
+      };
+    }
+    return {
+      id: tpl.id, t: tpl.t, bloco: tpl.bloco, p: tpl.p, w: tpl.w, s: tpl.s, d: tpl.d, dep: tpl.dep,
+      descricao: tpl.descricao, responsavel: tpl.responsavel,
+      dataPrevista: tpl.dataPrevista, dataConclusao: tpl.dataConclusao,
+      observacoes: tpl.observacoes, area: tpl.area,
+      progresso: 0,
+      status: tpl.statusTemplate,
+      comentario: "",
+      custo_previsto: CB[tpl.id] || 1000,
+      custo_realizado: 0
+    };
+  });
+  return { ...obra, tarefas, templateId: template.id, templateName: template.nome };
+}
+
 const OBRAS_DEFAULT = [
   makeObra(1, "Brasília — Rodoviária Plano Piloto", "Brasília-DF", "Rodoviária Plano Piloto, Loja B-07", "2026-02-03", "Baruque Oliveira",
     [100,100,100,100,100,100,100,100,100,100,100,100,40,100,60,70,50,0,100,60,30,0,0,80,100,0,0,0,0,0,0,0,0,0,0,0,0],
@@ -391,8 +482,8 @@ async function callAI(prompt) {
 }
 
 function exportCSV() {
-  const hdr = ["Prioridade","Tarefa","Peso","Dependência","Início(dias)","Duração(dias)","Responsável","Custo Previsto"];
-  const rows = TT.map(t => [t.p, '"' + t.t + '"', t.w, t.dep || "", t.s, t.d, "", ""].join(","));
+  const hdr = ["Nº","Bloco","Item","Descrição / Detalhamento","Responsável","Status","Data Prevista","Data Conclusão","Observações","Área"];
+  const rows = TT.map(t => [t.id, "", '"' + t.t + '"', "", "", "", "", "", "", ""].join(","));
   const a = document.createElement("a");
   a.href = "data:text/csv;charset=utf-8," + encodeURIComponent("\uFEFF" + [hdr.join(","), ...rows].join("\n"));
   a.download = "modelo_implantacao.csv";
@@ -499,6 +590,58 @@ function Tabs({ tabs, active, onChange }) {
           fontFamily: "'Montserrat',sans-serif"
         }}>{t.l}</button>
       ))}
+    </div>
+  );
+}
+
+// ─── TEMPLATE SELECTOR (Dashboard e Detalhe da Implantação) ───────────────────
+function TemplateSelector({ obra, templates, onApply, readOnly, dark }) {
+  const options = getTemplateOptions(templates);
+  const currentId = obra.templateId ?? 0;
+  const current = options.find(t => t.id === currentId) || options[0];
+  const [pending, setPending] = useState(null);
+  const labelColor = dark ? B.dourado : B.cinza;
+  const textColor = dark ? B.creme : B.cafe;
+
+  return (
+    <div onClick={e => e.stopPropagation()} style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+      <span style={{ fontSize: 10, color: labelColor, fontFamily: "'Montserrat',sans-serif" }}>📋 Template:</span>
+      {readOnly ? (
+        <span style={{ fontSize: 10, fontWeight: 700, color: textColor, fontFamily: "'Montserrat',sans-serif" }}>{current.nome}</span>
+      ) : (
+        <select
+          value={currentId}
+          onClick={e => e.stopPropagation()}
+          onChange={e => {
+            const id = Number(e.target.value);
+            if (id === currentId) return;
+            const tpl = options.find(t => t.id === id);
+            if (tpl) setPending(tpl);
+          }}
+          style={{ fontSize: 10, fontWeight: 700, padding: "4px 7px", borderRadius: 6, border: "1px solid " + (dark ? B.dourado + "66" : B.creme), background: dark ? "rgba(255,255,255,.08)" : B.offwhite, color: textColor, fontFamily: "'Montserrat',sans-serif", cursor: "pointer", minHeight: 28 }}
+        >
+          {options.map(t => <option key={t.id} value={t.id}>{t.nome}</option>)}
+        </select>
+      )}
+
+      {pending && (
+        <div onClick={e => { e.stopPropagation(); setPending(null); }} style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,.7)", zIndex: 500, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div onClick={e => e.stopPropagation()} style={{ background: B.branco, borderRadius: 14, padding: 20, maxWidth: 380, width: "100%" }}>
+            <div style={{ fontFamily: "'Montserrat',sans-serif", fontSize: 16, fontWeight: 800, color: B.cafe, textAlign: "center", marginBottom: 10 }}>Alterar template da implantação?</div>
+            <div style={{ fontSize: 12, color: B.cinza, marginBottom: 16, lineHeight: 1.6, fontFamily: "'Montserrat',sans-serif" }}>
+              Ao confirmar, as tarefas serão sincronizadas com o template <strong>{pending.nome}</strong>: tarefas que continuam existindo (mesmo título) mantêm seu andamento, tarefas novas do template são criadas, e tarefas que não fazem mais parte do template são removidas.
+              <br /><br />
+              <strong style={{ color: B.cafe }}>O Status e o Progresso das tarefas que continuam existindo serão preservados.</strong>
+              <br /><br />
+              Deseja realmente continuar?
+            </div>
+            <div style={{ display: "flex", gap: 8 }}>
+              <Btn outline color={B.cinza} onClick={() => setPending(null)}>Cancelar</Btn>
+              <Btn full color={B.verde} onClick={() => { onApply(pending); setPending(null); }}>Confirmar alteração</Btn>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -1981,7 +2124,7 @@ function TopBar({ isMobile, onMenu, alertCount, view, selObra, user, onLogout })
 }
 
 // ─── HOME ─────────────────────────────────────────────────────────────────────
-function HomeView({ obras, onSelect, logs, isMobile }) {
+function HomeView({ obras, onSelect, logs, isMobile, templates, onApplyTemplate, user }) {
   const [tab, setTab] = useState("dash");
   const tot = obras.length;
   const atrs = obras.filter(o => o.obraStatus === "Atrasada").length;
@@ -2036,6 +2179,9 @@ function HomeView({ obras, onSelect, logs, isMobile }) {
                   <span style={{ fontSize: 10, color: B.verde, fontFamily: "'Montserrat',sans-serif" }}>✅ {o.conc} conc.</span>
                   {o.atras > 0 && <span style={{ fontSize: 10, color: B.vermelho, fontFamily: "'Montserrat',sans-serif" }}>⚠️ {o.atras} atras.</span>}
                   <span style={{ fontSize: 10, color: B.cinza, fontFamily: "'Montserrat',sans-serif" }}>IDP: {o.idp}</span>
+                </div>
+                <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px solid " + B.creme }}>
+                  <TemplateSelector obra={o} templates={templates} onApply={tpl => onApplyTemplate(o, tpl)} readOnly={!canEdit(user)} />
                 </div>
               </div>
             ))}
@@ -2098,7 +2244,7 @@ function HomeView({ obras, onSelect, logs, isMobile }) {
 }
 
 // ─── OBRA DETAIL ─────────────────────────────────────────────────────────────
-function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user }) {
+function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user, templates, onApplyTemplate }) {
   const [tab, setTab] = useState("overview");
   const [aiOut, setAiOut] = useState({});
   const [aiLoad, setAiLoad] = useState({});
@@ -2151,6 +2297,9 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user }) {
           <span style={{ fontSize: 10, color: B.dourado, fontFamily: "'Montserrat',sans-serif" }}>Dia {obra.elap}/{obra.total}</span>
           <span style={{ fontSize: 10, color: B.dourado, fontFamily: "'Montserrat',sans-serif" }}>Avanço: {obra.avanco}%</span>
           <span style={{ fontSize: 10, color: B.dourado, fontFamily: "'Montserrat',sans-serif" }}>IDP: {obra.idp}</span>
+        </div>
+        <div style={{ marginTop: 8 }}>
+          <TemplateSelector obra={obra} templates={templates} onApply={tpl => onApplyTemplate(obra, tpl)} readOnly={readOnly} dark />
         </div>
       </div>
       <Tabs tabs={TABS} active={tab} onChange={setTab} />
@@ -2217,7 +2366,7 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user }) {
                       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ fontSize: 12, color: tk.status === "Atrasado" ? B.vermelho : B.cafe, fontWeight: tk.status === "Atrasado" ? 700 : 500, lineHeight: 1.35, fontFamily: "'Montserrat',sans-serif" }}>
-                            {tk.t}
+                            {tk.bloco ? tk.bloco + " — " : ""}{tk.t}
                             {blocked && <span style={{ marginLeft: 4, fontSize: 10 }}>🔒</span>}
                             {dl <= 3 && dl >= 0 && tk.status !== "Concluído" && <span style={{ marginLeft: 4, fontSize: 10, color: B.laranja }}>⏰{dl}d</span>}
                           </div>
@@ -2226,7 +2375,7 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user }) {
                         <div style={{ display: "flex", gap: 7, alignItems: "center", flexShrink: 0 }}>
                           <div style={{ fontSize: 12, fontWeight: 700, color: statusColor(tk.status), fontFamily: "'Montserrat',sans-serif" }}>{tk.progresso}%</div>
                           {(tk.arquivos?.length > 0) && <span style={{ fontSize: 10, color: B.caramelo, fontFamily: "'Montserrat',sans-serif" }}>📎{tk.arquivos.length}</span>}
-                          {!readOnly && <button onClick={() => { if (editing) { setEditId(null); } else { setEditId(tk.id); setEditData({ status: tk.status, progresso: tk.progresso, comentario: tk.comentario || "", responsavel: tk.responsavel || "" }); } }} style={{ background: editing ? B.caramelo : B.offwhite, border: "1px solid " + B.creme, borderRadius: 6, padding: "5px 9px", cursor: "pointer", fontSize: 11, color: editing ? "white" : B.caramelo, fontWeight: 700, minHeight: 32, fontFamily: "'Montserrat',sans-serif" }}>✏️</button>}
+                          {!readOnly && <button onClick={() => { if (editing) { setEditId(null); } else { setEditId(tk.id); setEditData({ status: tk.status, progresso: tk.progresso, comentario: tk.comentario || "", responsavel: tk.responsavel || "", dataPrevista: tk.dataPrevista || "", dataConclusao: tk.dataConclusao || "" }); } }} style={{ background: editing ? B.caramelo : B.offwhite, border: "1px solid " + B.creme, borderRadius: 6, padding: "5px 9px", cursor: "pointer", fontSize: 11, color: editing ? "white" : B.caramelo, fontWeight: 700, minHeight: 32, fontFamily: "'Montserrat',sans-serif" }}>✏️</button>}
                           {readOnly && (tk.arquivos?.length > 0) && <button onClick={() => setEditId(editing ? null : tk.id)} style={{ background: editing ? B.caramelo : B.offwhite, border: "1px solid " + B.creme, borderRadius: 6, padding: "5px 9px", cursor: "pointer", fontSize: 11, color: editing ? "white" : B.caramelo, fontWeight: 700, minHeight: 32, fontFamily: "'Montserrat',sans-serif" }}>📁</button>}
                         </div>
                       </div>
@@ -2238,6 +2387,44 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user }) {
                   </div>
                   {editing && (
                     <div style={{ padding: "14px 13px", background: "#fffdf5", borderTop: "1px solid " + B.dourado + "33" }}>
+                      <div style={{ marginBottom: 12 }}>
+                        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr 1fr" : "1fr 1fr 1fr", gap: 10, marginBottom: 10 }}>
+                          <div>
+                            <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Responsável</label>
+                            <div style={{ fontSize: 12, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>{tk.responsavel || "—"}</div>
+                          </div>
+                          <div>
+                            <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Área</label>
+                            <div style={{ fontSize: 12, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>{tk.area || "—"}</div>
+                          </div>
+                        </div>
+                        {tk.descricao && (
+                          <div style={{ marginBottom: 10 }}>
+                            <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Descrição / Detalhamento</label>
+                            <div style={{ fontSize: 12, color: B.cafe, lineHeight: 1.5, fontFamily: "'Montserrat',sans-serif" }}>{tk.descricao}</div>
+                          </div>
+                        )}
+                        {tk.observacoes && (
+                          <div style={{ marginBottom: 10 }}>
+                            <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Observações</label>
+                            <div style={{ fontSize: 12, color: B.cafe, lineHeight: 1.5, fontFamily: "'Montserrat',sans-serif" }}>{tk.observacoes}</div>
+                          </div>
+                        )}
+                        <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10 }}>
+                          <div>
+                            <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Data Prevista</label>
+                            {readOnly
+                              ? <div style={{ fontSize: 12, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>{tk.dataPrevista || "—"}</div>
+                              : <input type="date" value={editData.dataPrevista || ""} onChange={e => setEditData({ ...editData, dataPrevista: e.target.value })} style={{ width: "100%", padding: "9px", borderRadius: 7, border: "1px solid " + B.creme, fontSize: 12, background: B.offwhite, minHeight: 42, fontFamily: "'Montserrat',sans-serif", boxSizing: "border-box" }} />}
+                          </div>
+                          <div>
+                            <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Data Conclusão</label>
+                            {readOnly
+                              ? <div style={{ fontSize: 12, color: B.cafe, fontFamily: "'Montserrat',sans-serif" }}>{tk.dataConclusao || "—"}</div>
+                              : <input type="date" value={editData.dataConclusao || ""} onChange={e => setEditData({ ...editData, dataConclusao: e.target.value })} style={{ width: "100%", padding: "9px", borderRadius: 7, border: "1px solid " + B.creme, fontSize: 12, background: B.offwhite, minHeight: 42, fontFamily: "'Montserrat',sans-serif", boxSizing: "border-box" }} />}
+                          </div>
+                        </div>
+                      </div>
                       {!readOnly && (
                         <>
                           <div style={{ display: "grid", gridTemplateColumns: isMobile ? "1fr" : "1fr 1fr", gap: 10, marginBottom: 10 }}>
@@ -2630,6 +2817,104 @@ function WhatsAppView({ obras, contatos, setContatos, agend, setAgend }) {
   );
 }
 
+// Parser de uma linha CSV com suporte a campos entre aspas (que podem conter o próprio delimitador).
+// Necessário porque colunas como "Descrição / Detalhamento" e "Observações" são texto livre e
+// frequentemente contêm vírgulas — um split(",") ingênuo desalinha as colunas seguintes.
+function parseCSVLine(line, delimiter) {
+  const result = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (inQuotes) {
+      if (c === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQuotes = false;
+      } else cur += c;
+    } else if (c === '"') inQuotes = true;
+    else if (c === delimiter) { result.push(cur); cur = ""; }
+    else cur += c;
+  }
+  result.push(cur);
+  return result.map(v => v.trim());
+}
+
+// Colunas esperadas na planilha de template. "Nº" identifica a tarefa/linha (a quantidade de
+// tarefas = quantidade de linhas com "Nº" preenchido); as demais alimentam os dados da tarefa.
+const TEMPLATE_COLUMNS = {
+  numero: "Nº",
+  bloco: "Bloco",
+  item: "Item",
+  descricao: "Descrição / Detalhamento",
+  responsavel: "Responsável",
+  status: "Status",
+  dataPrevista: "Data Prevista",
+  dataConclusao: "Data Conclusão",
+  observacoes: "Observações",
+  area: "Área"
+};
+
+// Normaliza um nome de cabeçalho (maiúsculas/minúsculas, acentos, espaços/quebras de linha
+// extras, caracteres invisíveis) SOMENTE para localizar a coluna correta — nunca é aplicada
+// aos valores das células, que são lidos e armazenados exatamente como estão na planilha.
+function normalizeHeaderKey(h) {
+  return String(h || "")
+    .normalize("NFD").replace(new RegExp("[\\u0300-\\u036f]", "g"), "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function findColumnIndex(hdrs, canonicalName) {
+  const target = normalizeHeaderKey(canonicalName);
+  return hdrs.findIndex(h => normalizeHeaderKey(h) === target);
+}
+
+// Converte dados já tabulares (matriz de linhas — vindos de CSV ou de uma planilha XLSX já
+// lida pela biblioteca de Excel, nunca de bytes brutos do arquivo) em tarefas de template.
+// rows[0] é o cabeçalho; rows[1..] são os registros. A coluna "Nº" identifica cada tarefa
+// (como um PROCV): só conta como tarefa a linha que tiver "Nº" E "Item" preenchidos — os
+// demais campos daquela mesma linha alimentam a tarefa. Retorna { tarefas } ou { erro }.
+function rowsToTemplateTasks(rows) {
+  if (!rows || rows.length < 2) return { erro: "Arquivo vazio ou sem linhas de dados." };
+  const hdrs = rows[0].map(h => String(h ?? "").trim());
+  const colIdx = {};
+  Object.entries(TEMPLATE_COLUMNS).forEach(([key, name]) => { colIdx[key] = findColumnIndex(hdrs, name); });
+  const faltando = [];
+  if (colIdx.numero === -1) faltando.push("Nº");
+  if (colIdx.item === -1) faltando.push("Item");
+  if (faltando.length) {
+    return { erro: "Não foi possível localizar a coluna " + faltando.map(c => '"' + c + '"').join(" e ") + " no cabeçalho do arquivo. Colunas encontradas: " + hdrs.filter(Boolean).join(", ") };
+  }
+  const val = (row, key) => colIdx[key] === -1 ? "" : String(row[colIdx[key]] ?? "").trim();
+
+  const idsUsados = new Set();
+  const tarefas = [];
+  rows.slice(1).forEach(row => {
+    const numeroRaw = val(row, "numero");
+    const itemRaw = val(row, "item");
+    if (!numeroRaw || !itemRaw) return;
+    const id = parseInt(numeroRaw, 10);
+    if (!Number.isFinite(id) || idsUsados.has(id)) return;
+    idsUsados.add(id);
+    tarefas.push({
+      id,
+      t: itemRaw,
+      bloco: val(row, "bloco"),
+      descricao: val(row, "descricao"),
+      responsavel: val(row, "responsavel"),
+      status: val(row, "status"),
+      dataPrevista: val(row, "dataPrevista"),
+      dataConclusao: val(row, "dataConclusao"),
+      observacoes: val(row, "observacoes"),
+      area: val(row, "area"),
+      p: 1, w: 0.02, s: 0, d: 5, dep: null
+    });
+  });
+
+  if (!tarefas.length) return { erro: "Nenhuma linha com \"Nº\" e \"Item\" preenchidos foi encontrada. Nenhum template foi criado." };
+  return { tarefas };
+}
+
 function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, contatos, setContatos, agend, setAgend }) {
   const [tab, setTab] = useState("backup");
   const [msg, setMsg] = useState("");
@@ -2641,18 +2926,46 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
   const handleFile = async (e) => {
     const file = e.target.files[0];
     if (!file) return;
-    const txt = await file.text();
-    const lines = txt.trim().split("\n").filter(Boolean);
-    if (lines.length < 2) { setMsg("❌ Arquivo inválido."); return; }
-    const hdrs = lines[0].split(",").map(h => h.replace(/"/g, "").trim());
-    const tarefas = lines.slice(1).map((line, i) => {
-      const vals = line.split(",").map(v => v.replace(/"/g, "").trim());
-      const o = {};
-      hdrs.forEach((h, j) => o[h] = vals[j] || "");
-      return { id: i + 1, p: parseInt(o["Prioridade"]) || 1, t: o["Tarefa"] || "Tarefa " + (i + 1), w: parseFloat(o["Peso"]) || 0.02, s: parseInt(o["Início(dias)"]) || 0, d: parseInt(o["Duração(dias)"]) || 5, dep: parseInt(o["Dependência"]) || null, progresso: 0, status: "Não Iniciado", comentario: "", responsavel: o["Responsável"] || "", custo_previsto: parseInt(o["Custo Previsto"]) || 2000, custo_realizado: 0 };
-    });
-    setMsg("✅ " + tarefas.length + " tarefas importadas!");
-    setTemplates([...templates, { id: Date.now(), nome: file.name.replace(".csv", ""), descricao: "Importado em " + new Date().toLocaleDateString("pt-BR"), tarefas }]);
+    const isExcel = /\.xlsx?$/i.test(file.name);
+    let rows;
+    try {
+      if (isExcel) {
+        // .xlsx/.xls é um pacote binário (ZIP + XML) — NUNCA lido como texto. A biblioteca
+        // "xlsx" (SheetJS) faz o parsing real: workbook → primeira planilha → matriz de linhas.
+        const buf = await file.arrayBuffer();
+        const workbook = XLSX.read(buf, { type: "array" });
+        const sheet = workbook.Sheets[workbook.SheetNames[0]];
+        rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "", raw: false });
+      } else {
+        const rawTxt = await file.text();
+        // Remove BOM (invisível, gerado por "Salvar como CSV UTF-8" no Excel) — sem isso, o
+        // primeiro cabeçalho da planilha não bate com "Item" e todas as linhas caem no fallback.
+        const txt = rawTxt.replace(new RegExp("^\\uFEFF"), "");
+        const lines = txt.trim().split(/\r?\n/).filter(Boolean);
+        if (lines.length < 2) { setMsg("❌ Arquivo inválido."); e.target.value = ""; return; }
+        // Detecta o delimitador: Excel em português (BR) costuma exportar CSV com ";" em vez de ",".
+        const delimiter = lines[0].split(";").length > lines[0].split(",").length ? ";" : ",";
+        rows = lines.map(line => parseCSVLine(line, delimiter));
+      }
+    } catch (err) {
+      setMsg("❌ Não foi possível ler o arquivo (" + (isExcel ? "Excel" : "CSV") + " inválido ou corrompido): " + err.message);
+      e.target.value = "";
+      return;
+    }
+
+    // Localiza as colunas pelo nome (tolerante a maiúsculas/minúsculas, acentos e espaços
+    // extras) e monta as tarefas — mesma lógica para CSV e XLSX, já que ambos chegam aqui
+    // como uma matriz de linhas (nunca como bytes/texto bruto do arquivo).
+    const resultado = rowsToTemplateTasks(rows);
+    if (resultado.erro) {
+      setMsg("❌ " + resultado.erro);
+      e.target.value = "";
+      return;
+    }
+
+    setMsg("✅ " + resultado.tarefas.length + " tarefas importadas!");
+    setTemplates([...templates, { id: Date.now(), nome: file.name.replace(/\.(xlsx?|csv)$/i, ""), descricao: "Importado em " + new Date().toLocaleDateString("pt-BR"), tarefas: resultado.tarefas }]);
+    e.target.value = "";
   };
 
   // ═══ BACKUP COMPLETO ═══════════════════════════════════════════════════════
@@ -2828,13 +3141,15 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
 
       {tab === "import" && (
         <div style={{ background: B.branco, borderRadius: 12, padding: 20, border: "1px solid " + B.creme }}>
-          <div style={{ fontWeight: 700, fontSize: 14, color: B.cafe, marginBottom: 6, fontFamily: "'Montserrat',sans-serif" }}>Importar Planilha CSV</div>
-          <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.6, marginBottom: 14, fontFamily: "'Montserrat',sans-serif" }}>Importe um CSV com a estrutura de tarefas para criar um template de implantação.</div>
+          <div style={{ fontWeight: 700, fontSize: 14, color: B.cafe, marginBottom: 6, fontFamily: "'Montserrat',sans-serif" }}>Importar Planilha (Excel ou CSV)</div>
+          <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.6, marginBottom: 14, fontFamily: "'Montserrat',sans-serif" }}>
+            Importe um arquivo <strong>.xlsx</strong> ou <strong>.csv</strong> com a estrutura de tarefas para criar um template de implantação. Colunas reconhecidas: <strong>Nº</strong>, <strong>Bloco</strong>, <strong>Item</strong>, <strong>Descrição / Detalhamento</strong>, <strong>Responsável</strong>, <strong>Status</strong>, <strong>Data Prevista</strong>, <strong>Data Conclusão</strong>, <strong>Observações</strong>, <strong>Área</strong>. A coluna "Nº" identifica cada tarefa — a quantidade de tarefas criadas é igual à quantidade de linhas com "Nº" e "Item" preenchidos (linhas com "Nº" preenchido por numeração automática, mas sem "Item", não contam). A coluna "Bloco" define o número exibido ao lado do título. Todas as colunas exceto "Nº" e "Item" podem ficar em branco.
+          </div>
           <div style={{ border: "2px dashed " + B.creme, borderRadius: 10, padding: "24px", textAlign: "center", marginBottom: 12 }}>
             <div style={{ fontSize: 28, marginBottom: 6 }}>📥</div>
             <label style={{ cursor: "pointer", display: "block" }}>
-              <span style={{ fontSize: 13, fontWeight: 700, color: B.caramelo, fontFamily: "'Montserrat',sans-serif" }}>Selecionar arquivo CSV</span>
-              <input type="file" accept=".csv" onChange={handleFile} style={{ display: "none" }} />
+              <span style={{ fontSize: 13, fontWeight: 700, color: B.caramelo, fontFamily: "'Montserrat',sans-serif" }}>Selecionar arquivo .xlsx ou .csv</span>
+              <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFile} style={{ display: "none" }} />
             </label>
           </div>
           {msg && <div style={{ background: msg.startsWith("✅") ? "#e8f5e1" : "#fdecea", padding: 10, borderRadius: 8, fontSize: 12, color: msg.startsWith("✅") ? B.verde : B.vermelho, fontWeight: 700, fontFamily: "'Montserrat',sans-serif" }}>{msg}</div>}
@@ -2845,7 +3160,7 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
         <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
           <div style={{ background: B.branco, borderRadius: 12, padding: 18, border: "1px solid " + B.creme }}>
             <div style={{ fontWeight: 700, fontSize: 14, color: B.cafe, marginBottom: 6, fontFamily: "'Montserrat',sans-serif" }}>Modelo CSV para Excel</div>
-            <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.6, marginBottom: 12, fontFamily: "'Montserrat',sans-serif" }}>37 tarefas padrão. Edite no Excel e reimporte como template.</div>
+            <div style={{ fontSize: 12, color: B.cinza, lineHeight: 1.6, marginBottom: 12, fontFamily: "'Montserrat',sans-serif" }}>Modelo com "Nº" e os títulos das 37 tarefas padrão na coluna "Item". Preencha Descrição / Detalhamento, Responsável, Status, Datas, Observações e Área no Excel e reimporte na aba "Importar".</div>
             <Btn full onClick={exportCSV}>⬇️ Baixar Modelo CSV</Btn>
           </div>
           <div style={{ background: B.branco, borderRadius: 12, padding: 18, border: "1px solid " + B.creme }}>
@@ -2990,6 +3305,9 @@ export default function App() {
     setSelObra(obra); setView("obra-detail");
   }, [user]);
   const handleCriar = useCallback((nova) => { setObras(prev => [...prev, nova]); }, []);
+  const handleApplyTemplate = useCallback((obra, template) => {
+    handleUpdate(applyTemplateToObra(obra, template));
+  }, [handleUpdate]);
   const handleLogout = () => {
     sessionStore.clear();
     setUser(null); setView("home"); setSidebarOpen(false); setScreen("landing");
@@ -3085,8 +3403,8 @@ export default function App() {
           )}
           <TopBar isMobile={isMobile} onMenu={() => setSidebarOpen(true)} alertCount={alertCount} view={view} selObra={selObra} user={user} onLogout={handleLogout} />
           <div style={{ flex: 1, padding: isMobile ? "0 16px 24px" : "0 26px 24px", overflowX: "hidden" }}>
-            {view === "home" && <HomeView obras={obrasVisiveis} onSelect={handleSelect} logs={user?.isVisitor ? [] : logs} isMobile={isMobile} />}
-            {view === "obra-detail" && selObra && canAccessObra(user, selObra.id) && <ObraDetail obra={selObra} onBack={() => setView("home")} onUpdate={handleUpdate} addLog={addLog} isMobile={isMobile} user={user} />}
+            {view === "home" && <HomeView obras={obrasVisiveis} onSelect={handleSelect} logs={user?.isVisitor ? [] : logs} isMobile={isMobile} templates={templates} onApplyTemplate={handleApplyTemplate} user={user} />}
+            {view === "obra-detail" && selObra && canAccessObra(user, selObra.id) && <ObraDetail obra={selObra} onBack={() => setView("home")} onUpdate={handleUpdate} addLog={addLog} isMobile={isMobile} user={user} templates={templates} onApplyTemplate={handleApplyTemplate} />}
             {view === "nova" && (!user?.isVisitor && canEdit(user) && (isAdmin(user) || user?.permissoes?.todas)
               ? <NovaObra onBack={() => setView("home")} templates={templates} onCriar={handleCriar} isMobile={isMobile} />
               : <AccessDenied />)}
