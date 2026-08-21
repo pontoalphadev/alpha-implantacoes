@@ -32,6 +32,94 @@ const store = {
 
 // ─── USERS & PERMISSIONS ──────────────────────────────────────────────────────
 // Admins fixos do sistema: sempre existem, não podem ser removidos
+// ─── DADOS COMPARTILHADOS (Supabase) ─────────────────────────────────────────
+// Antes tudo vivia no localStorage de cada navegador, então cada máquina era uma
+// ilha. Agora é uma base só. Duas decisões importantes aqui:
+//
+// 1. UMA LINHA POR OBRA. O app salvava o array inteiro de obras a cada mudança;
+//    numa base compartilhada isso faria um usuário apagar o trabalho do outro.
+//    Como toda alteração passa por handleUpdate, gravar só a obra alterada resolve.
+//
+// 2. Conjuntos globais (logs, contatos, templates, agendamentos) têm baixa
+//    concorrência e ficam como chave-valor em app_data.
+const dataStore = {
+  async carregarObras() {
+    const { data, error } = await supabase
+      .from("obras").select("id, data").order("id", { ascending: true });
+    if (error) { console.error("carregarObras:", error.message); return null; }
+    // A RLS já devolve só as obras que este usuário pode ver.
+    return (data || []).map(r => ({ ...r.data, id: r.id }));
+  },
+
+  async salvarObra(obra) {
+    const { error } = await supabase
+      .from("obras").update({ data: obra }).eq("id", obra.id);
+    if (error) { console.error("salvarObra:", error.message); return { ok: false, erro: error.message }; }
+    return { ok: true };
+  },
+
+  async criarObra(obra) {
+    const { error } = await supabase
+      .from("obras").insert({ id: obra.id, data: obra });
+    if (error) { console.error("criarObra:", error.message); return { ok: false, erro: error.message }; }
+    return { ok: true };
+  },
+
+  async carregarChave(key, def) {
+    const { data, error } = await supabase
+      .from("app_data").select("data").eq("key", key).maybeSingle();
+    if (error || !data) return def;
+    return data.data ?? def;
+  },
+
+  async salvarChave(key, valor) {
+    const { error } = await supabase
+      .from("app_data").upsert({ key, data: valor }, { onConflict: "key" });
+    if (error) console.error("salvarChave " + key + ":", error.message);
+  },
+
+  // Usado pela restauração de backup: substitui a base inteira. Só admin passa
+  // pela RLS, e a interface ainda exige confirmação digitada.
+  async substituirTudo({ obras, logs, contatos, templates, agend }) {
+    const { data: atuais } = await supabase.from("obras").select("id");
+    const idsAtuais = (atuais || []).map(r => r.id);
+    const idsNovos = (obras || []).map(o => o.id);
+    const remover = idsAtuais.filter(id => !idsNovos.includes(id));
+
+    if (remover.length) {
+      const { error } = await supabase.from("obras").delete().in("id", remover);
+      if (error) return { ok: false, erro: error.message };
+    }
+    if (obras?.length) {
+      const linhas = obras.map(o => ({ id: o.id, data: o }));
+      const { error } = await supabase.from("obras").upsert(linhas, { onConflict: "id" });
+      if (error) return { ok: false, erro: error.message };
+    }
+    await Promise.all([
+      dataStore.salvarChave("ai-logs-v2", logs || []),
+      dataStore.salvarChave("ai-contatos-v2", contatos || []),
+      dataStore.salvarChave("ai-templates-v2", templates || []),
+      dataStore.salvarChave("ai-agend-v2", agend || null)
+    ]);
+    return { ok: true };
+  },
+
+  // Snapshot da base antes de uma restauração, para haver caminho de volta.
+  async snapshotAntesDeRestaurar() {
+    const [obras, logs, contatos, templates, agend] = await Promise.all([
+      dataStore.carregarObras(),
+      dataStore.carregarChave("ai-logs-v2", []),
+      dataStore.carregarChave("ai-contatos-v2", []),
+      dataStore.carregarChave("ai-templates-v2", []),
+      dataStore.carregarChave("ai-agend-v2", null)
+    ]);
+    await dataStore.salvarChave("_snapshot-pre-restauracao", {
+      criadoEm: new Date().toISOString(), obras, logs, contatos, templates, agend
+    });
+    return { obras: obras?.length || 0 };
+  }
+};
+
 // Contatos exibidos na tela de "aguardando aprovação". Só para o usuário saber a
 // quem pedir liberação — nenhuma senha, nenhum privilégio vem daqui. Quem é admin
 // de verdade está na coluna role da tabela profiles.
@@ -2929,6 +3017,8 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
   const [novoTpl, setNovoTpl] = useState({ nome: "", descricao: "" });
   const [backupMsg, setBackupMsg] = useState("");
   const [restoreConfirm, setRestoreConfirm] = useState(null); // { data, fileName }
+  const [confirmaTexto, setConfirmaTexto] = useState("");
+  const [restaurando, setRestaurando] = useState(false);
   const [selectedObraId, setSelectedObraId] = useState(obras[0]?.id || null);
 
   const handleFile = async (e) => {
@@ -3026,19 +3116,42 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
     e.target.value = ""; // permite recarregar mesmo arquivo
   };
 
-  const confirmRestore = () => {
+  // ATENÇÃO: numa base compartilhada, restaurar deixou de ser uma ação local e
+  // inofensiva — ela SOBRESCREVE os dados de toda a equipe. Por isso: só admin,
+  // confirmação digitada, e um snapshot automático antes de qualquer escrita.
+  const confirmRestore = async () => {
     const { data } = restoreConfirm;
-    if (data.obras) setObras(data.obras);
-    if (data.logs && setLogs) setLogs(data.logs);
-    if (data.contatos && setContatos) setContatos(data.contatos);
-    if (data.templates) setTemplates(data.templates);
-    if (data.agend && setAgend) setAgend(data.agend);
-    if (data.users) { try { localStorage.setItem("ai-users-v2", JSON.stringify(data.users)); } catch {} }
-    if (data.recoveries) { try { localStorage.setItem("ai-recovery-v1", JSON.stringify(data.recoveries)); } catch {} }
-    if (data.adminLogs) { try { localStorage.setItem("ai-adminlog-v1", JSON.stringify(data.adminLogs)); } catch {} }
+
+    if (confirmaTexto.trim().toUpperCase() !== "RESTAURAR") {
+      setBackupMsg("❌ Digite RESTAURAR para confirmar.");
+      return;
+    }
+
+    setRestaurando(true);
+    setBackupMsg("⏳ Salvando snapshot da base atual...");
+    const snap = await dataStore.snapshotAntesDeRestaurar();
+
+    setBackupMsg("⏳ Restaurando " + (data.obras?.length || 0) + " obras...");
+    const res = await dataStore.substituirTudo({
+      obras: data.obras, logs: data.logs, contatos: data.contatos,
+      templates: data.templates, agend: data.agend
+    });
+    setRestaurando(false);
+
+    if (!res.ok) {
+      setBackupMsg("❌ Falha na restauração: " + res.erro + " — nada foi alterado além do snapshot.");
+      return;
+    }
+
+    // Usuários e permissões NÃO são restaurados do arquivo: as contas agora vivem
+    // no Supabase Auth, e sobrescrevê-las por um JSON antigo tiraria o acesso de
+    // quem foi cadastrado depois do backup.
     setRestoreConfirm(null);
-    setBackupMsg("✅ Restauração concluída! Recarregue a página para ver todos os dados atualizados.");
-    setTimeout(() => { if (confirm("Deseja recarregar a página agora para ver todos os dados?")) window.location.reload(); }, 800);
+    setConfirmaTexto("");
+    setBackupMsg("✅ Restauração concluída na base compartilhada (" + (data.obras?.length || 0) +
+      " obras). Snapshot dos " + snap.obras + " registros anteriores guardado. " +
+      "As contas de usuário não foram alteradas.");
+    setTimeout(() => { if (window.confirm("Recarregar a página para ver os dados restaurados?")) window.location.reload(); }, 1200);
   };
 
   // ═══ EXPORTAR OBRA ESPECÍFICA (CSV) ════════════════════════════════════════
@@ -3217,12 +3330,35 @@ function ConfigView({ obras, templates, setTemplates, setObras, logs, setLogs, c
               <strong>Versão:</strong> {restoreConfirm.data._meta.appVersion || "?"}<br />
               <strong>Contém:</strong> {restoreConfirm.data._meta.totalObras} obras, {restoreConfirm.data._meta.totalTarefas} tarefas, {restoreConfirm.data._meta.totalArquivos} arquivos
             </div>
-            <div style={{ background: "#fdecea", border: "1px solid " + B.vermelho + "44", borderRadius: 8, padding: 12, marginBottom: 16, fontSize: 12, color: B.vermelho, fontWeight: 600, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.6 }}>
-              ⚠️ Todos os dados atuais serão <strong>substituídos</strong> pelos do backup. Esta ação não pode ser desfeita (a menos que você tenha feito um backup dos dados atuais antes).
+            <div style={{ background: "#fdecea", border: "1px solid " + B.vermelho + "44", borderRadius: 8, padding: 12, marginBottom: 14, fontSize: 12, color: B.vermelho, fontWeight: 600, fontFamily: "'Montserrat',sans-serif", lineHeight: 1.6 }}>
+              ⚠️ Isto substitui os dados de <strong>TODA A EQUIPE</strong>, não só os seus. Qualquer obra ou progresso que outra pessoa tenha lançado depois deste backup será perdido.
+              <div style={{ marginTop: 8, fontWeight: 500, color: B.cafe }}>
+                Um snapshot da base atual é salvo automaticamente antes de sobrescrever, mas avise a equipe antes de continuar.
+              </div>
+              <div style={{ marginTop: 8, fontWeight: 500, color: B.cafe }}>
+                As <strong>contas de usuário não são alteradas</strong> — elas vivem no Supabase e não vêm do arquivo.
+              </div>
+            </div>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 6, textTransform: "uppercase", letterSpacing: "0.5px", fontFamily: "'Montserrat',sans-serif" }}>
+                Digite RESTAURAR para confirmar
+              </label>
+              <input
+                value={confirmaTexto}
+                onChange={e => setConfirmaTexto(e.target.value)}
+                placeholder="RESTAURAR"
+                autoComplete="off"
+                style={{ width: "100%", padding: "11px 12px", borderRadius: 8, fontSize: 13, fontWeight: 700, letterSpacing: "1px", textAlign: "center", background: B.offwhite, color: B.cafe, fontFamily: "'Montserrat',sans-serif", boxSizing: "border-box",
+                         border: "2px solid " + (confirmaTexto.trim().toUpperCase() === "RESTAURAR" ? B.verde : B.creme) }}
+              />
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <Btn outline color={B.cinza} onClick={() => setRestoreConfirm(null)}>Cancelar</Btn>
-              <Btn full color={B.vermelho} onClick={confirmRestore}>♻️ Sim, restaurar</Btn>
+              <Btn outline color={B.cinza} onClick={() => { setRestoreConfirm(null); setConfirmaTexto(""); }}>Cancelar</Btn>
+              <Btn full color={B.vermelho}
+                   disabled={restaurando || confirmaTexto.trim().toUpperCase() !== "RESTAURAR"}
+                   onClick={confirmRestore}>
+                {restaurando ? "⏳ Restaurando..." : "♻️ Sobrescrever a base"}
+              </Btn>
             </div>
           </div>
         </div>
@@ -3283,38 +3419,73 @@ export default function App() {
   const [userRefresh, setUserRefresh] = useState(0);
 
 
+  // Quem pode gravar nos conjuntos globais. Sem esta checagem, um usuário com
+  // "somente visualização" tentaria escrever, a RLS recusaria, e o console
+  // encheria de erro de permissão sem motivo.
+  const podeGravarGlobal = !!user && !user.isVisitor && !user.permissoes?.viewOnly
+    && (isAdmin(user) || user.permissoes?.todas);
+
+  // Carrega da base compartilhada, e só depois de haver usuário logado — antes
+  // disso a RLS (corretamente) não devolveria nada.
   useEffect(() => {
+    if (!user || user.isVisitor) return;
+    let vivo = true;
     (async () => {
-      const oo = await store.get("ai-obras-v2", null); if (oo) setObras(oo);
-      const ll = await store.get("ai-logs-v2", []); setLogs(ll);
-      const cc = await store.get("ai-contatos-v2", []); setContatos(cc);
-      const tt = await store.get("ai-templates-v2", []); setTemplates(tt);
-      const ag = await store.get("ai-agend-v2", { ativo: false, dias: ["seg", "qua", "sex"], hora: "08:00", ultimoEnvio: null }); setAgend(ag);
+      const [oo, ll, cc, tt, ag] = await Promise.all([
+        dataStore.carregarObras(),
+        dataStore.carregarChave("ai-logs-v2", []),
+        dataStore.carregarChave("ai-contatos-v2", []),
+        dataStore.carregarChave("ai-templates-v2", []),
+        dataStore.carregarChave("ai-agend-v2", { ativo: false, dias: ["seg", "qua", "sex"], hora: "08:00", ultimoEnvio: null })
+      ]);
+      if (!vivo) return;
+      // Base vazia NÃO é semeada com as obras de demonstração: numa base
+      // compartilhada isso poluiria os dados reais da rede. Ela fica vazia até
+      // alguém cadastrar uma obra ou restaurar o backup.
+      setObras((oo || []).map(recalc));
+      setLogs(ll); setContatos(cc); setTemplates(tt); setAgend(ag);
       setLoaded(true);
     })();
-  }, []);
+    return () => { vivo = false; };
+    // eslint-disable-next-line
+  }, [user?.id]);
 
-  useEffect(() => { if (loaded) store.set("ai-obras-v2", obras); }, [obras, loaded]);
-  useEffect(() => { if (loaded) store.set("ai-logs-v2", logs); }, [logs, loaded]);
-  useEffect(() => { if (loaded) store.set("ai-contatos-v2", contatos); }, [contatos, loaded]);
-  useEffect(() => { if (loaded) store.set("ai-templates-v2", templates); }, [templates, loaded]);
-  useEffect(() => { if (loaded) store.set("ai-agend-v2", agend); }, [agend, loaded]);
+  // O modo visitante continua local, com as obras de demonstração sanitizadas.
+  useEffect(() => {
+    if (user?.isVisitor) { setObras(OBRAS_DEFAULT); setLoaded(true); }
+  }, [user?.isVisitor]);
+
+  // As obras NÃO são mais salvas como array inteiro — cada alteração grava só a
+  // obra alterada, em handleUpdate/handleCriar. Os conjuntos globais seguem
+  // salvos por inteiro, que é seguro por terem pouca concorrência.
+  useEffect(() => { if (loaded && podeGravarGlobal) dataStore.salvarChave("ai-logs-v2", logs); }, [logs, loaded, podeGravarGlobal]);
+  useEffect(() => { if (loaded && podeGravarGlobal) dataStore.salvarChave("ai-contatos-v2", contatos); }, [contatos, loaded, podeGravarGlobal]);
+  useEffect(() => { if (loaded && podeGravarGlobal) dataStore.salvarChave("ai-templates-v2", templates); }, [templates, loaded, podeGravarGlobal]);
+  useEffect(() => { if (loaded && podeGravarGlobal) dataStore.salvarChave("ai-agend-v2", agend); }, [agend, loaded, podeGravarGlobal]);
 
   const addLog = useCallback((obraNome, tarefa, campo, de, para) => {
     setLogs(prev => [...prev, { id: Date.now(), ts: new Date().toISOString(), obra: obraNome, tarefa, campo, de, para }]);
   }, []);
 
-  const handleUpdate = useCallback((updated) => {
+  const handleUpdate = useCallback(async (updated) => {
     const r = recalc(updated);
     setObras(prev => prev.map(o => o.id === r.id ? r : o));
     setSelObra(r);
+    // Grava só esta obra. É o que impede um usuário de sobrescrever o trabalho
+    // do outro, que aconteceria se o array inteiro fosse enviado.
+    const res = await dataStore.salvarObra(r);
+    if (!res.ok) alert("Não foi possível salvar no servidor: " + res.erro + "\n\nSua alteração aparece na tela mas NÃO foi gravada. Recarregue a página.");
   }, []);
 
   const handleSelect = useCallback((obra) => {
     if (!canAccessObra(user, obra.id)) return;
     setSelObra(obra); setView("obra-detail");
   }, [user]);
-  const handleCriar = useCallback((nova) => { setObras(prev => [...prev, nova]); }, []);
+  const handleCriar = useCallback(async (nova) => {
+    const res = await dataStore.criarObra(nova);
+    if (!res.ok) { alert("Não foi possível criar a obra no servidor: " + res.erro); return; }
+    setObras(prev => [...prev, nova]);
+  }, []);
   const handleApplyTemplate = useCallback((obra, template) => {
     handleUpdate(applyTemplateToObra(obra, template));
   }, [handleUpdate]);
