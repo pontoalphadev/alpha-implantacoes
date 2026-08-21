@@ -429,14 +429,14 @@ const statusColor = (s) => ({
   "Concluído": B.verde, "Concluída": B.verde, "No Prazo": B.verde,
   "Em Andamento": B.latte, "Em Risco": B.laranja,
   "Atrasado": B.vermelho, "Atrasada": B.vermelho,
-  "Bloqueado": B.cinza, "Não Iniciado": B.caramelo
+  "Bloqueado": B.cinza, "Não Iniciado": B.caramelo, "Não se aplica": B.cinza
 }[s] || B.caramelo);
 
 const statusBg = (s) => ({
   "Concluído": "#e8f5e1", "Concluída": "#e8f5e1", "No Prazo": "#e8f5e1",
   "Em Andamento": "#fff8ee", "Em Risco": "#fff0e0",
   "Atrasado": "#fdecea", "Atrasada": "#fdecea",
-  "Não Iniciado": B.creme, "Bloqueado": "#f0edf8"
+  "Não Iniciado": B.creme, "Bloqueado": "#f0edf8", "Não se aplica": "#eae7e3"
 }[s] || B.creme);
 
 const prioColor = (p) => [B.vermelho, B.laranja, B.latte, B.caramelo, B.verde, B.cinza, B.marrom][p - 1] || B.caramelo;
@@ -2624,7 +2624,7 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user, templates,
       {tab === "tarefas" && (
         <div>
           <div style={{ display: "flex", gap: 6, marginBottom: 12, overflowX: "auto", paddingBottom: 4 }}>
-            {["Todos", "Concluído", "Em Andamento", "Atrasado", "Não Iniciado"].map(s => (
+            {["Todos", "Concluído", "Em Andamento", "Atrasado", "Não Iniciado", "Não se aplica"].map(s => (
               <button key={s} onClick={() => setFilterS(s)} style={{ padding: "6px 12px", borderRadius: 16, border: "1px solid " + (filterS === s ? statusColor(s) : B.creme), background: filterS === s ? statusColor(s) : "white", color: filterS === s ? "white" : B.caramelo, cursor: "pointer", fontSize: 11, fontWeight: 700, whiteSpace: "nowrap", minHeight: 34, fontFamily: "'Montserrat',sans-serif" }}>{s}</button>
             ))}
           </div>
@@ -2706,7 +2706,7 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user, templates,
                             <div>
                               <label style={{ fontSize: 10, fontWeight: 700, color: B.caramelo, display: "block", marginBottom: 4, textTransform: "uppercase", fontFamily: "'Montserrat',sans-serif" }}>Status</label>
                               <select value={editData.status} onChange={e => setEditData({ ...editData, status: e.target.value })} style={{ width: "100%", padding: "9px", borderRadius: 7, border: "1px solid " + B.creme, fontSize: 12, background: B.offwhite, minHeight: 42, fontFamily: "'Montserrat',sans-serif" }}>
-                                {["Não Iniciado", "Em Andamento", "Concluído", "Atrasado"].map(s => <option key={s} value={s}>{s}</option>)}
+                                {["Não Iniciado", "Em Andamento", "Concluído", "Atrasado", "Não se aplica"].map(s => <option key={s} value={s}>{s}</option>)}
                               </select>
                             </div>
                             <div>
@@ -2754,7 +2754,7 @@ function ObraDetail({ obra, onBack, onUpdate, addLog, isMobile, user, templates,
             </select>
             <select value={filterS} onChange={e => setFilterS(e.target.value)} style={{ padding: "7px 10px", borderRadius: 7, border: "1px solid " + B.creme, fontSize: 11, background: B.offwhite, flex: 1, minWidth: 100, fontFamily: "'Montserrat',sans-serif" }}>
               <option value="Todos">Todos Status</option>
-              {["Concluído", "Em Andamento", "Atrasado", "Não Iniciado"].map(s => <option key={s} value={s}>{s}</option>)}
+              {["Concluído", "Em Andamento", "Atrasado", "Não Iniciado", "Não se aplica"].map(s => <option key={s} value={s}>{s}</option>)}
             </select>
             <label style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 11, color: B.caramelo, cursor: "pointer", minHeight: 36, fontFamily: "'Montserrat',sans-serif" }}>
               <input type="checkbox" checked={baseline} onChange={e => setBaseline(e.target.checked)} />Baseline
