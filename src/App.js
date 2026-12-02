@@ -163,7 +163,7 @@ const ADMIN_CONTATOS = [
   { nome: "Lucas",    email: "lucas@pontoacafe.com.br" },
   { nome: "Israel",   email: "israel.daywis@gmail.com" },
   { nome: "Vinicius", email: "viniciusalveswork@outlook.com" },
-  { nome: "Ricardo",  email: "implantacao@pontoacafe.com.br" }
+  { nome: "Andre Bezerra",  email: "implantacao@pontoacafe.com.br" }
 ];
 
 // ─── USUÁRIOS & PERMISSÕES (Supabase) ────────────────────────────────────────
